@@ -655,6 +655,26 @@ What it does **not** protect against - read this before giving a program real cr
   `.git/info/exclude` for your copy alone). Any other folder, such as an unpacked ZIP, is copied whole
   except for `.env` files, databases and logs, so keep nothing private in it. The same happens, with a
   warning, when git is not installed or refuses to read the checkout.
+- **Releases are signed**, from v0.2.0 on. A release on GitHub has a `manifest.json` with a signature and
+  the SHA-256 of the tarball. The public key is in `vm/release-signers`, and its fingerprint is
+  `SHA256:XEpSLUmPj7NugY0r8onCKLl6u4ws/bpmcYMkWCnWupg`. To check a release by hand, download its files
+  into one folder on a Linux machine and run this there. The VM will do, but under WSL it does not see your
+  Windows drives, so download the files inside it. `<folder>` is a Cybertron folder you already have and
+  trust, such as `/opt/cybertron` in the VM, not the one you are checking. `ssh-keygen` is in the package
+  `openssh-client`:
+
+  ```bash
+  ssh-keygen -Y verify -f <folder>/vm/release-signers -I release@cybertron -n cybertron-release \
+    -s manifest.json.sig < manifest.json
+  sha256sum cybertron-*.tar.gz
+  ```
+
+  The first command must say `Good "cybertron-release" signature` and show that fingerprint. The second must
+  print the `sha256` in `manifest.json`. Also look at `repo` and `version` there, which must be the ones you
+  wanted, and at `expires_at`, which must not have passed: an old release is still correctly signed. If your
+  folder is from before v0.2.0, it has no `vm/release-signers`; take that file from this repository and
+  compare the fingerprint. GitHub's own "Source code" downloads are not signed. Upgrading from Settings is
+  not possible yet.
 
 ## Operating it
 
