@@ -719,7 +719,7 @@ Terminology in the UI: programs are "PROGRAMS", the user is "USER", the VM is "T
   `sudo`) so a first installation lets exactly this PC reach the UI; `-AllowFrom auto|<list>`
   passes `--allow-from` and replaces the stored list.
 - Both modes pass the version options of §9. `-AllowDowngrade` passes `--allow-downgrade`; it is not
-  saved in `config.json`.
+  saved in `config.json`. What they copy: §10.
 - PowerShell 5.1 compatible, no admin needed except for the WSL feature install.
 - Settings > About shows `GET /api/host` as "Grid resources" meters (`web/js/host-usage.js`),
   polled every 10 s while the tab is open, with a hint per `platform` under pressure.
@@ -747,7 +747,7 @@ Terminology in the UI: programs are "PROGRAMS", the user is "USER", the VM is "T
   `--sse-disconnect` (close the stream before the answer; resumed with `Last-Event-ID`),
   `--protocol REV`. `make run-fake` sets `CYBERTRON_FAKE_MCP=1`, which lets the simulated program daemon run
   stdio MCP servers as the current user (without it they answer "not in simulation mode").
-- `scripts/dev-parallels.sh`: sync the repo to a VM over ssh and re-provision/restart.
+- `scripts/dev-parallels.sh`: sync the repo (§10) to a VM over ssh and re-provision/restart.
 - `tests/`: unit tests that run on macOS/Linux without a VM (server with fake gridctl/programd via
   env `CYBERTRON_FAKE=1`, runtime against `mock_llm`, programd shell/file tools, cron parser, markdown
   brain budget). `CYBERTRON_FAKE=1` makes `Gridctl` and `ProgramdClient` use in-process fakes so the
@@ -811,6 +811,27 @@ asked for it, `--allow-downgrade`; each one only when the folder's `vm/provision
 **During an upgrade** the grid must not be changed by hand (README, "Updating"). There is no lock: a second
 `provision.sh`, an edit of `cybertron.env`, `gridctl` commands and processes that write below
 `/var/lib/cybertron` are neither prevented nor noticed.
+
+## 10. What is copied from the source folder (`vm/source-files.sh`)
+
+Programs can read `/opt/cybertron`, so private files in the source folder must not get there.
+
+- A git checkout (the folder has `.git`): the files git does not ignore, tracked ones and new ones
+  (`git ls-files --cached --others --exclude-standard`: `.gitignore`, `.git/info/exclude` and the personal
+  excludes file of the account that runs git, which under `sudo` is root and not the user). Deleted files and
+  checkouts inside the folder are skipped, on Windows also symbolic links.
+- Any other folder, such as an unpacked ZIP: everything.
+- A checkout whose files git cannot list (git is missing, refuses the folder, or answers for a checkout around
+  it because `.git` is damaged, which shows because the list, `--full-name`, has no `vm/provision.sh`):
+  everything, with a warning.
+- In every case the callers' fixed exclude lists apply too (`.git`, `.venv`, caches, and in the installers
+  `.env`, `.env.*`, `*.db`, `*.db-wal`, `*.db-shm`, `*.log`), also to tracked files.
+
+`vm/source-files.sh DIR` prints the names, each ended by a zero byte, for `tar --null -T -`. Used by
+`vm/provision.sh` (copy to `/opt/cybertron`) and `scripts/dev-parallels.sh` (which uses tar for a checkout, so
+that nothing an earlier sync copied stays in the VM's `~/cybertron-src`, and rsync for other folders).
+`Get-PackFolder` in `windows/Install-Cybertron.ps1` does the same in PowerShell: it copies these files to a
+temporary folder and packs that.
 
 ## Deviations
 
