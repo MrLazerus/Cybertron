@@ -140,8 +140,13 @@ Press **TEST** after saving: it checks a plain reply and a tool call.
 
 The form starts from a preset. **Cloud** presets only need an API key pasted: **DeepSeek**,
 **Claude**, **OpenAI**. **Your own** presets need the address of your server: **Corporate** and
-**Local**. A preset fills in the protocol, base URL and sensible limits; everything stays
-editable. **LIST MODELS** saves the form and asks the endpoint what it offers, so it also works
+**Local**. A preset fills in the protocol, sensible limits and, except for Local, a base URL;
+everything stays editable. On a Windows (WSL) or Mac grid the Local preset first shows the one
+command that sets up Ollama on that computer (`Setup-LocalLLM.ps1`; see [Local LLM](windows/README.md#local-llm-ollama-on-this-pc)); fill in the form
+yourself only for a model server on another machine, or, on a grid with the password login, with
+the values the command prints.
+
+**LIST MODELS** saves the form and asks the endpoint what it offers, so it also works
 before a model is chosen. A provider added that way has no model yet (it is stored as
 `choose-a-model`, shown as "no model"): pick one and press **Save**, otherwise programs that use
 the provider's default model stop with "No model is chosen for this provider yet". On a provider
@@ -151,9 +156,17 @@ that already has a model, LIST MODELS with an empty model field leaves the store
 |---|---|---|---|
 | DeepSeek | `https://api.deepseek.com/v1` | `deepseek-chat` or `deepseek-reasoner` | API key from the DeepSeek console. Reasoning text is shown as a collapsible "thinking" block. |
 | Corporate: an OpenAI-compatible server or gateway in your network (vLLM, TGI, LiteLLM, ...) | `https://llm.example.internal/v1` | whatever the server lists | Use **LIST MODELS**. Extra headers and a "verify TLS" switch are available for internal gateways with private certificates. The model must support tool/function calling. |
-| Local: Ollama, LM Studio, vLLM on your own machine | `http://<host>:11434/v1` (Ollama's port) | e.g. `qwen2.5:14b` | No API key. Pick a model with tool support. |
+| Local: Ollama on the Windows PC (or Mac) the grid runs on | filled in by the guided setup | chosen by the guided setup | Run the one command the preset shows (`Setup-LocalLLM.ps1`). |
+| Local: Ollama, LM Studio, vLLM on another machine | `http://<address>:11434/v1` (Ollama's port) | one that **LIST MODELS** shows | No API key. The server must listen on the network. Pick a model with tool support. |
 | OpenAI | `https://api.openai.com/v1` | whatever **LIST MODELS** shows | Protocol `openai`. Models that want `max_completion_tokens` instead of `max_tokens`, or accept only their default temperature, are detected from the first refusal and handled from then on. |
 | Claude (Anthropic) | `https://api.anthropic.com` | e.g. `claude-opus-5-5`, `claude-fable-5-2`, `claude-sonnet-5-5`, `claude-haiku-5-5` | Protocol `anthropic`. API key from the Claude Console. `/v1` at the end of the URL is accepted too. Tick **vision**; set the context size to the model's window (1 000 000 for the models named here). |
+
+A program uses its provider's model. **Model override** (in the new program wizard and in the
+program's settings) picks another one for that program only: a list of what the provider offers,
+or **Other…** for a name of your own. A name the provider does not list gets a warning and one
+question when you save it; it is not refused, because some gateways accept unlisted names.
+**Test this program's model** in the program's settings checks a reply and a tool call with the
+provider and model that program really uses, and writes nothing to its chat.
 
 Notes for the `anthropic` protocol:
 
@@ -673,6 +686,16 @@ endpoint, the model name exists (LIST MODELS), and that the VM can reach the hos
 for `anthropic`, e.g. `https://api.anthropic.com/v1/models`; any HTTP answer, even 401 without a
 key, means the host is reachable). "tools_ok: false" means the model answered but did not produce a tool call: pick a model
 with function-calling support.
+
+**Provider TEST passes, but a program says the model was not found.**
+The program has a **Model override** that its provider does not have; the message in the chat names
+both. Open the program's settings, set Model override to "Provider's model", save, and press
+**Test this program's model**.
+
+**"The host name ... cannot be found."**
+Either the provider's base URL names a machine that does not exist (correct it in **SETTINGS → LLM
+providers**), or the grid has no network connection at the moment. For Ollama on the PC the grid runs
+on, use the guided setup (`Setup-LocalLLM.ps1`) instead of typing an address.
 
 **A program cannot reach the internet / can reach it although switched off.**
 `grep INTERNET /etc/cybertron/programs/<slug>.conf` and `sudo nft list table inet cybertron`. If the
