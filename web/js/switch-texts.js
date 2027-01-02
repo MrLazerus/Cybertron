@@ -77,4 +77,9 @@ export const SWITCH_INFO = {
     changes: 'Installs nothing. It works only while Use GPU is on in Settings.',
     off: 'Switch it off here. Jobs you already approved go on; cancel them in Settings, under Use GPU.',
   },
+  codeSudo: {
+    does: 'Lets commands with network in the Code tab use sudo, for example to install software. You still approve each command.',
+    changes: 'Installs nothing. But these commands can then read the file with the stored secrets of this program, and could send them away.',
+    off: 'Switch it off here. Restart the desktop to end what still runs. On Linux kernels before 6.7, common with WSL, commands could reach the file through the browser.',
+  },
 };

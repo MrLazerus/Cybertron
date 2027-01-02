@@ -242,6 +242,8 @@ class Keeper:
         ctx.audit.log("system", "secrets.state", {"state": box.state, "store": box.store})
         log.info("stored secrets: %s%s", box.state, " (key: %s)" % box.store if box.store else "")
         ctx.events.publish("secrets.updated", {"state": box.state})
+        if (admin := getattr(ctx, "admin", None)) is not None:
+            admin.secrets_changed()
         teams.refresh(ctx)
 
     async def _env_files(self) -> bool:

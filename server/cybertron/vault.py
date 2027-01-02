@@ -1,7 +1,8 @@
 """The stored secrets, encrypted (SPEC section 15).
 
 What is secret: the API key and the header values of a provider, the variables of a resource, and the headers and
-variables of an MCP server. Each value is replaced by a token of ``secretbox`` in the column it always had, so the
+variables of an MCP server. And of the admin features (SPEC section 13): the password or key of a mail or push trigger, the
+private key for the log collector, and the token with which this computer works for another Cybertron. Each value is replaced by a token of ``secretbox`` in the column it always had, so the
 names stay readable and everything that only needs those works without a key.
 
 Two keys. The *data key* encrypts the values. It is in the database (``settings.secrets_keyring``), encrypted with
@@ -17,7 +18,7 @@ States:
 Reading is done by ``Database`` itself: a row that is read has the values in it, so no reader has to think of this.
 A value that cannot be decrypted stays a token; ``unreadable`` recognises it. It is kept as it is when its row is
 saved, never sent anywhere, and no new key is ever made while one exists. Writing is explicit: ``seal_provider``,
-``seal_env``, ``seal_mcp``.
+``seal_env``, ``seal_mcp``, ``seal_trigger``, ``seal_setting``. Settings are read with ``open_setting``.
 """
 
 from __future__ import annotations
@@ -49,7 +50,13 @@ BEHIND = "secrets_env_behind"       # settings: "1" when env files were written 
 LOST = "secrets_lost"               # settings: what a reset has removed and the user has to enter again
 RING_PURPOSE = "keyring.data-key"
 STORES = ("host", "local", "fake")
-COLUMNS = ("api_key", "headers", "env", "mcp")
+COLUMNS = ("api_key", "headers", "env", "mcp", "secret")
+# (table, columns with secrets in them, which rows). The secret of a web form is only a hash of its address.
+TABLES = (("providers", ("api_key", "headers"), ""), ("resources", ("env", "mcp"), ""),
+          ("admin_triggers", ("secret",), " WHERE kind IN ('email','push')"))
+SETTINGS = {"admin_syslog": ("key", "syslog.key"), "admin_worker": ("token", "worker.token")}      # key -> (field, purpose)
+KINDS = {"providers": "provider", "resources": "resource", "admin_triggers": "trigger", "admin_syslog": "syslog", "admin_worker": "worker"}
+LABELS = {"provider.api_key": "API key", "trigger.secret": "password or key", "syslog.key": "private key", "worker.token": "token"}
 VACUUM_MAX_BYTES = 1024 * 1024 * 1024
 CACHE_ENTRIES = 4096
 _KEY_RE = re.compile(r"[0-9a-f]{64}")
@@ -67,6 +74,7 @@ AWAY = {
 DAMAGED = ("The stored API keys and passwords are locked: the record of their key in the database is damaged or missing. "
            "Restore a backup of the database, or enter them again.")
 NO_CIPHER = "The stored API keys and passwords are locked: encryption does not work on this machine. Nothing was changed."
+ONE_DAMAGED = "What is stored for this cannot be read. Enter it again."
 NOT_DONE = ("The stored API keys and passwords could not be encrypted. They are unchanged and keep working, and Cybertron "
             "tries again. New ones cannot be saved until then.")
 
@@ -118,12 +126,17 @@ def convert(column: str, text: object, change: Change) -> object:
     """A column with every secret in it changed; the same object when nothing was."""
     if not isinstance(text, str) or not text:
         return text
-    if column == "api_key":
-        new = change(text, "provider.api_key")
+    if column in ("api_key", "secret"):
+        new = change(text, "provider.api_key" if column == "api_key" else "trigger.secret")
         return "" if new is None else new
     data = _object(text)
     if data is None:
         return text
+    if column in SETTINGS:
+        field, purpose = SETTINGS[column]
+        value = data.get(field)
+        new = {**data, field: change(value, purpose) or ""} if isinstance(value, str) and value else data
+        return text if new == data else _dumps(new)
     if column == "headers":
         new = _map(data, "provider.header", change)
     elif column == "env":
@@ -373,14 +386,26 @@ class Vault:
 
     # -- walking through a database ------------------------------------------------------------------
     @staticmethod
-    def _rows(q: Callable) -> Iterator[tuple[str, int, dict]]:
-        for table, wanted in (("providers", ("api_key", "headers")), ("resources", ("env", "mcp"))):
+    def _rows(q: Callable, tables: tuple | None = None) -> Iterator[tuple[str, int, dict]]:
+        """(table, id, columns). A setting is a table of its own here, with the column that it is called."""
+        for table, wanted, where in TABLES if tables is None else tables:
             there = {row["name"] for row in q("PRAGMA table_info(%s)" % table)}
             columns = [name for name in wanted if name in there]        # an older copy may not have all of them
-            if not columns:
+            if not columns or (where and "kind" not in there):
                 continue
-            for row in q("SELECT id, %s FROM %s" % (", ".join(columns), table)):
+            for row in q("SELECT id, %s FROM %s%s" % (", ".join(columns), table, where)):
                 yield table, row["id"], {name: row[name] for name in columns}
+        if q("PRAGMA table_info(settings)"):
+            for name in SETTINGS:
+                for row in q("SELECT value FROM settings WHERE key=?", (name,)):
+                    yield name, 0, {name: row["value"]}
+
+    @staticmethod
+    def _store(x: Callable, table: str, rid: int, new: dict) -> None:
+        if table in SETTINGS:
+            x("UPDATE settings SET value=? WHERE key=?", (new[table], table))
+        else:
+            x("UPDATE %s SET %s WHERE id=?" % (table, ", ".join(name + "=?" for name in new)), (*new.values(), rid))
 
     @classmethod
     def _walk(cls, q: Callable, change: Change) -> Iterator[tuple[str, int, dict]]:
@@ -417,7 +442,7 @@ class Vault:
             return token
         changed = list(cls._walk(q, change))
         for table, rid, new in changed:
-            x("UPDATE %s SET %s WHERE id=?" % (table, ", ".join(name + "=?" for name in new)), (*new.values(), rid))
+            cls._store(x, table, rid, new)
         return len(changed)
 
     # -- reading and writing single values ------------------------------------------------------------
@@ -449,6 +474,18 @@ class Vault:
             if isinstance(text, str) and secretbox.PREFIX in text:
                 row[name] = convert(name, text, self._opened)
         return row
+
+    def open_setting(self, key: str, text: str | None) -> str | None:
+        """The text of one of ``SETTINGS``, with its secret in it. ``Database`` does not do this: it gives a setting as it is."""
+        return convert(key, text, self._opened)             # type: ignore[return-value]
+
+    def of_admin(self, opened: bool) -> list[tuple[str, str]]:
+        """(purpose, value) of every secret of the admin features, as it is stored or as it is. For ``Guard``."""
+        found: list[tuple[str, str]] = []
+        for _, _, columns in self._rows(self.db.raw, TABLES[2:]):
+            for name, text in columns.items():
+                convert(name, text, lambda value, purpose: found.append((purpose, self._opened(value, purpose) if opened else value)) or value)
+        return found
 
     def _sealer(self) -> Change:
         """Tokens stay: those are values that could not be read. What is stored already stays as it is stored. Before
@@ -491,15 +528,25 @@ class Vault:
     def seal_mcp(self, cfg: dict) -> str:
         return self._sealed("mcp", _dumps(cfg))
 
+    def seal_trigger(self, secret: str) -> str:
+        """``admin_triggers.secret`` of a mail or push trigger."""
+        return self._sealed("secret", secret)
+
+    def seal_setting(self, key: str, cfg: dict) -> str:
+        return self._sealed(key, _dumps(cfg))
+
     # -- what cannot be read ---------------------------------------------------------------------------
+    def why(self) -> str:
+        """For the user, when a value came out of the database still encrypted."""
+        return self.reason or ONE_DAMAGED
+
     def problems(self) -> list[dict]:
-        """``[{"kind": "provider"|"resource", "id", "name", "fields": [names]}]``: values that no key at hand
-        opens. Names only."""
+        """``[{"kind": one of KINDS, "id", "name", "fields": [names]}]``: values that no key at hand opens. Names only."""
         fields: list[str] = []
 
         def change(value: str, purpose: str) -> str:
             if is_token(self._opened(value, purpose)):
-                fields.append("API key" if purpose == "provider.api_key" else purpose.partition(":")[2])
+                fields.append(LABELS.get(purpose) or purpose.partition(":")[2])
             return value
         out = []
         for table, rid, columns in self._rows(self.db.raw):
@@ -507,8 +554,8 @@ class Vault:
             for name, text in columns.items():
                 convert(name, text, change)
             if fields:
-                row = self.db.one("SELECT name FROM %s WHERE id=?" % table, (rid,)) or {}
-                out.append({"kind": table[:-1], "id": rid, "name": str(row.get("name") or ""), "fields": list(fields)})
+                row = {} if table in SETTINGS else self.db.one("SELECT name FROM %s WHERE id=?" % table, (rid,)) or {}
+                out.append({"kind": KINDS[table], "id": rid, "name": str(row.get("name") or ""), "fields": list(fields)})
         return out
 
     def lost(self) -> list[dict]:
@@ -526,7 +573,7 @@ class Vault:
             def change(value: str, purpose: str) -> str | None:
                 return None if is_token(self._opened(value, purpose)) else value
             for table, rid, new in list(self._walk(self.db.raw, change)):
-                self.db.x("UPDATE %s SET %s WHERE id=?" % (table, ", ".join(name + "=?" for name in new)), (*new.values(), rid))
+                self._store(self.db.x, table, rid, new)
             if self.state != "ready":
                 self.db.set_setting(RING, None)
             self.db.set_setting(LOST, _dumps([*self.lost(), *gone]) if gone or self.lost() else None)

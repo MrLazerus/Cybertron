@@ -130,7 +130,7 @@ class EverySwitchTests(unittest.TestCase):
     def test_the_texts(self):
         text = (WEB / "js" / "switch-texts.js").read_text(encoding="utf-8")
         names = re.findall(r"^  (\w+): \{$", text, re.M)
-        self.assertEqual(len(names), 15)           # three of them for Use GPU, built with featureToggle()
+        self.assertEqual(len(names), 16)           # four of them built with featureToggle()
         used = " ".join(source for name, source in self.sources() if name != "switch-texts.js")
         for name in names:
             self.assertIn("SWITCH_INFO.%s" % name, used)

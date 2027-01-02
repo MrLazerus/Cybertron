@@ -20,7 +20,8 @@ import asyncio
 import logging
 from typing import Any, Callable, Coroutine, NamedTuple
 
-from ..api_util import maintenance
+from .. import vault
+from ..api_util import ApiError, maintenance
 from .redact import Redactor
 
 log = logging.getLogger("cybertron.admin")
@@ -80,8 +81,11 @@ class Feature:
         """Remove what belongs to this program. Its number can be given to a new program later."""
 
     def secrets(self) -> list[str]:
-        """Secret values this feature keeps, so that the flight recorder can hide them."""
+        """Secret values this feature keeps, so that the flight recorder can hide them. Without those that cannot be read."""
         return []
+
+    def secrets_changed(self) -> None:
+        """The stored secrets can be read now, or no longer, or the user has given some up (secrets_keeper.py)."""
 
 
 class Admin:
@@ -118,6 +122,17 @@ class Admin:
         for feature in self.features:
             found += feature.secrets()
         return found
+
+    def sealed(self, seal: Callable, *what: Any) -> str:
+        """``seal`` of the vault. ApiError when nothing can be encrypted now, so that no secret is stored in plain text."""
+        try:
+            return seal(*what)
+        except vault.SecretsLocked as exc:
+            raise ApiError(exc.status, str(exc), code=exc.code) from None
+
+    def secrets_changed(self) -> None:
+        for feature in self.features:
+            self._tell(feature, "secrets_changed")
 
     # -- life ------------------------------------------------------------------------------------
     def setup_routes(self, app: Any) -> None:

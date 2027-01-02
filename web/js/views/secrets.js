@@ -131,14 +131,14 @@ export function mountSecrets(container) {
         }
       });
       add(todo, h('div', { class: 'card stack' }, h('h3', { text: 'Enter these again' }),
-        h('p', { class: 'hint', text: 'They were removed because they could not be read. Enter them under LLM providers, Shared resources or the Resources tab of the program.' }),
+        h('p', { class: 'hint', text: 'They were removed because they could not be read. Enter them under LLM providers, Shared resources or the Resources tab of the program. The password of a trigger is under Triggers, the key for the log collector under Log forwarding, and a computer that works for another Cybertron is connected again under Machines.' }),
         places(secrets.lost), h('div', null, btn)));
     }
   }
 
   add(container, h('div', { class: 'secrets-view scroll-view stack' },
     h('div', { class: 'card stack' }, h('h2', { text: 'Stored secrets' }),
-      h('p', { class: 'hint', text: 'API keys of providers, secret variables of resources, and headers of MCP servers. Cybertron encrypts them without any setup. How it stands:' }),
+      h('p', { class: 'hint', text: 'API keys of providers, secret variables of resources, headers of MCP servers, passwords and keys of triggers, the key for the log collector, and the connection of this computer to another Cybertron. Cybertron encrypts them without any setup. How it stands:' }),
       status),
     todo,
     h('div', { class: 'card stack' }, h('h3', { text: 'Good to know' }),

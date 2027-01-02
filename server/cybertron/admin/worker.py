@@ -9,7 +9,6 @@ of this computer: the other Cybertron decides what is asked, and never how much 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
@@ -20,13 +19,14 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 import aiohttp
 
-from .. import __version__, serialize
+from .. import __version__, serialize, vault
 from ..api_util import ApiError, as_bool, as_str, json_response, read_json
 from ..programd_client import ProgramdError
 from .ask import program_locked
 
 log = logging.getLogger("cybertron.admin.worker")
 
+SETTING = "admin_worker"
 RETRY_S = (2, 5, 15, 30, 60)
 WAITING_S = 3.0
 REQUEST_S = 40.0
@@ -65,11 +65,11 @@ class Worker:
 
     # -- settings --------------------------------------------------------------------------------
     def config(self) -> dict:
-        kept = serialize.loads(self.db.get_setting("admin_worker"), {})
+        kept = serialize.loads(self.db.vault.open_setting(SETTING, self.db.get_setting(SETTING)), {})
         return kept if isinstance(kept, dict) else {}
 
     def _save(self, **new: Any) -> None:
-        self.db.set_setting("admin_worker", json.dumps({**self.config(), **new}))
+        self.db.set_setting(SETTING, self.admin.sealed(self.db.vault.seal_setting, SETTING, {**self.config(), **new}))
         self._urgent.set()
         self._poke()
 
@@ -79,7 +79,11 @@ class Worker:
 
     def secrets(self) -> list[str]:
         token = self.config().get("token")
-        return [token, token.partition(".")[2]] if isinstance(token, str) and token else []
+        return [token, token.partition(".")[2]] if isinstance(token, str) and token and not vault.unreadable(token) else []
+
+    def secrets_changed(self) -> None:
+        self._urgent.set()
+        self._poke()
 
     def public(self) -> dict:
         cfg = self.config()
@@ -111,6 +115,8 @@ class Worker:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
         host = "[%s]" % cfg["address"] if ":" in cfg["address"] else cfg["address"]
+        if vault.unreadable(cfg.get("token")):
+            raise ApiError(503, self.db.vault.why(), code=vault.LOCKED)
         headers = {"Authorization": "Bearer " + cfg["token"]} if cfg.get("token") else {}
         more.setdefault("timeout", aiohttp.ClientTimeout(total=REQUEST_S, connect=10))
         return self._session.request(method, "https://%s:%d%s" % (host, cfg["port"], path), headers=headers, allow_redirects=False,
@@ -146,6 +152,10 @@ class Worker:
             if not cfg.get("token") or not (cfg.get("on") or self._unreported()):
                 if cfg.get("token") or self.state != "removed":         # the page says so until it is paired again
                     self._set("off")
+                await self._changed.wait()
+                continue
+            if vault.unreadable(cfg["token"]):          # nothing is sent, and nobody is asked again and again
+                self._set("problem", self.db.vault.why())
                 await self._changed.wait()
                 continue
             try:
@@ -385,6 +395,7 @@ class Worker:
             raise ApiError(400, "Choose the program that does the jobs.")
         if self.config().get("token"):
             raise ApiError(409, "This computer already works for another Cybertron. Disconnect it first.")
+        self.admin.sealed(self.db.vault.seal_setting, SETTING, {"token": "can one be stored"})       # before the code in the link is used up
         try:
             answer = await self._call(cfg, "/v1/pair", {"kind": "machine", "code": cfg.pop("code"), "name": name})
         except aiohttp.ServerFingerprintMismatch:
@@ -393,9 +404,11 @@ class Worker:
             raise ApiError(502, "The other Cybertron cannot be reached at %s, port %d. Both computers must be in the same network." % (cfg["address"], cfg["port"])) from None
         except ApiError as exc:
             raise ApiError(409, exc.message) from None
-        if not isinstance(answer.get("token"), str) or not re.fullmatch(r"[0-9]{6}", str(answer.get("number"))):
+        if not isinstance(answer.get("token"), str) or vault.unreadable(answer["token"]) or not re.fullmatch(r"[0-9]{6}", str(answer.get("number"))):
             raise ApiError(502, "The other Cybertron gave an answer that makes no sense.")
-        self.db.set_setting("admin_worker", json.dumps({**cfg, "token": answer["token"], "number": answer["number"], "on": True}))
+        self.db.x("UPDATE admin_work SET reported=1 WHERE reported=0")          # those were for another one
+        self.db.set_setting(SETTING, self.admin.sealed(self.db.vault.seal_setting, SETTING,
+                                                       {**cfg, "token": answer["token"], "number": answer["number"], "on": True}))
         self.admin.log("user", "machines.worker_paired", {"address": cfg["address"], "program_id": cfg["program_id"]})
         self.state, self.problem = "waiting", ""
         self._poke()
@@ -417,7 +430,7 @@ class Worker:
     async def _leave(self, request: Any) -> Any:
         cfg = self.config()
         await self._stop_job()
-        self.db.set_setting("admin_worker", None)
+        self.db.set_setting(SETTING, None)
         self._urgent.set()
         self.db.x("UPDATE admin_work SET reported=1 WHERE reported=0")
         self._poke()

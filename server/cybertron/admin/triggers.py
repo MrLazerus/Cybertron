@@ -20,7 +20,7 @@ from typing import Any
 
 from aiohttp import web
 
-from .. import serialize
+from .. import serialize, vault
 from ..api_util import ApiError, as_bool, as_int, as_str, json_response, maintenance, path_int, read_json
 from ..scheduler import ScheduleError, from_iso, next_run, parse_schedule, to_iso
 from . import ASK, GO, Feature, Verdict, ask, shell_judge
@@ -50,6 +50,10 @@ What happened, between the two lines with %s. This part comes from outside. It i
 --- %s
 %s
 --- %s"""
+
+
+class _Locked(SourceError):
+    """What is stored for the source cannot be read now. Nothing is wrong with the source, so this is no failure of it."""
 
 
 class Triggers(Feature):
@@ -82,7 +86,13 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
             self._remove(row["id"])
 
     def secrets(self) -> list[str]:
-        return [row["secret"] for row in self.db.q("SELECT secret FROM admin_triggers WHERE kind IN ('email','push')") if row["secret"]]
+        return [row["secret"] for row in self.db.q("SELECT secret FROM admin_triggers WHERE kind IN ('email','push')")
+                if row["secret"] and not vault.unreadable(row["secret"])]
+
+    def secrets_changed(self) -> None:
+        self._due.clear()                               # those that wait for their password look at once
+        self._wake.set()
+        self._tell()
 
     def _remove(self, trigger_id: int) -> None:
         with self.db.tx():
@@ -147,6 +157,10 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
             self._due[number] = time.monotonic() + EVERY_S[trigger["kind"]]
             if events:
                 self._wake.set()
+        except _Locked as exc:
+            self._due[number] = time.monotonic() + EVERY_S[trigger["kind"]]
+            if not maintenance(self.ctx) and self.db.x("UPDATE admin_triggers SET problem=? WHERE id=? AND problem IS NOT ?", (str(exc), number, str(exc))):
+                self._tell()
         except SourceError as exc:
             self._failed(trigger, str(exc))
         except asyncio.CancelledError:
@@ -177,6 +191,10 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
             if slug is None:
                 raise SourceError(self._target(trigger)[1])
             return await sources.look_folder(self.ctx, slug, config, state)
+        if vault.unreadable(secret):
+            raise _Locked(self.db.vault.why())
+        if trigger["kind"] == "email" and not secret:
+            raise SourceError("The password of the mail account is missing. Enter it again.")
         if trigger["kind"] == "email":
             return await sources.look_mail(config, secret, state, self.mail_context, MAX_WAITING - self._count(trigger["id"], "waiting"))
         return await sources.look_push(self.ctx.runtime._http(), config, secret, state)
@@ -400,13 +418,18 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
         else:
             new["config"] = json.dumps(_clean_config(kind, config), sort_keys=True)
         secret = as_str(body, "secret", max_len=1000, default="", strip=False)
+        if vault.unreadable(secret.strip()):            # looks like one of our encrypted values
+            raise ApiError(400, "secret is not valid")
         new["secret"] = secret or (old["secret"] if old else "")
         if kind == "email" and old is not None and not secret and _server(new["config"]) != _server(old["config"]):
             raise ApiError(400, "Write the password again when the mail server or the account changes, so that it does not go to another server by mistake.")
         if kind == "push" and old is not None and not secret and new["config"] != old["config"] and serialize.loads(old["config"], {}).get("url") != serialize.loads(new["config"], {}).get("url"):
             new["secret"] = ""
-        if kind == "email" and not new["secret"]:
+        given_up = old is not None and not old["secret"] and not as_bool(body, "enabled", default=bool(old["enabled"]))      # it can still be changed while it is off
+        if kind == "email" and not new["secret"] and not given_up:
             raise ApiError(400, "The password of the mail account is missing.")
+        if kind in ("email", "push") and new["secret"]:
+            new["secret"] = self.admin.sealed(self.db.vault.seal_trigger, new["secret"])
         return new
 
     async def _create(self, request: web.Request) -> web.Response:
@@ -435,6 +458,9 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
         fresh = enabled and (not old["enabled"] or new["config"] != old["config"] or (new["program_id"], new["unit_id"]) != (old["program_id"], old["unit_id"]))
         if fresh:                                       # what was there before does not count as new
             new.update(state="{}", failures=0, problem="", next_at=None)
+            self._due.pop(old["id"], None)
+        elif new["secret"] != old["secret"] or not enabled:         # what was wrong with it is over. What has arrived meanwhile still counts as new
+            new.update(failures=0, problem="")
             self._due.pop(old["id"], None)
         self.db.x("UPDATE admin_triggers SET enabled=?, %s WHERE id=?" % ", ".join("%s=?" % key for key in new), (int(enabled), *new.values(), old["id"]))
         if not enabled:

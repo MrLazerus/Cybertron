@@ -269,6 +269,90 @@ def test_what_leaves_cybertron_needs_a_card(data_dir, mock_llm):
     run(data_dir, scenario)
 
 
+def notices(got):
+    return [m["content"] for m in got["messages"] if m["kind"] == "notice"]
+
+
+def test_sudo_needs_its_switch(data_dir, mock_llm):
+    """Off: no card, nothing runs, and the user is told where the switch is. On: a card, and the program is told."""
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        url = "/api/programs/%d" % g.program["id"]
+        assert g.program["code_sudo"] is False
+        await g.call("PUT", url, {"code_sudo": "yes"}, 400)
+        script = tool("run_command", command="sudo apt-get install x", network=True, sudo=True) + tool("run_command", command="echo a; /usr/bin/sudo ls") + "!say over"
+        got = await g.say(script)
+        for one in tools_of(got):
+            assert (one["status"], one["result"]) == ("denied", code_rules.SUDO_OFF)
+        assert code_rules.SUDO_SWITCH in code_rules.SUDO_OFF and "Settings" in code_rules.SUDO_OFF
+        assert notices(got) == [code_rules.SUDO_NOTICE]                 # once, not with each command
+        assert g.ran("exec") == [] and (await g.call("GET", "/api/approvals"))["approvals"] == []
+        # What the model puts into the call does not count, whatever it is called.
+        await g.say("!toolraw run_command " + json.dumps({"command": "git push", "sudo": True}) + "\n!say ok", ("waiting_approval", "idle"))
+        if (await g.call("GET", g.one))["session"]["status"] == "waiting_approval":
+            await g.answer(await g.card())
+            await g.until("idle")
+        assert all(a["sudo"] is False for a in g.ran("exec"))
+        await g.say(tool("run_command", command="git push") + "!say ok", ("waiting_approval",))
+        await g.answer(await g.card())
+        await g.until("idle")
+        assert g.ran("exec")[-1]["sudo"] is False
+
+        assert (await g.call("PUT", url, {"code_sudo": True}))["program"]["code_sudo"] is True
+        script = tool("run_command", command="sudo ls") + "!say over"
+        await g.say(script, ("waiting_approval",))                      # still a card each time
+        await g.answer(await g.card())
+        got = await g.until("idle")
+        assert (g.ran("exec")[-1]["command"], g.ran("exec")[-1]["network"], g.ran("exec")[-1]["sudo"]) == ("sudo ls", True, True)
+        assert tools_of(got)[-1]["status"] == "ok"
+        await g.say(tool("run_command", command="echo offline") + "!say ok")
+        assert g.ran("exec")[-1]["sudo"] is False                       # the switch is about commands with network only
+        # Turned off while the card waits: it counts as it is when the command begins.
+        await g.say(script, ("waiting_approval",))
+        await g.call("PUT", url, {"code_sudo": False})
+        await g.answer(await g.card())
+        await g.until("idle")
+        assert g.ran("exec")[-1]["sudo"] is False
+        log = [json.loads(e["detail"]) if isinstance(e["detail"], str) else e["detail"] for e in (await g.call("GET", "/api/audit"))["entries"] if e["action"] == "program.code_sudo"]
+        assert [e["value"] for e in log] == ["off", "on"]
+    run(data_dir, scenario)
+
+
+def test_what_programd_says_about_sudo_reaches_the_user(data_dir, mock_llm):
+    async def scenario(g):
+        await g.set_up(mock_llm)
+        await g.session()
+        real = g.backend.code
+
+        async def code(slug, call_id, op, args, timeout):
+            got = await real(slug, call_id, op, args, timeout)
+            return {**got, "meta": {**got["meta"], flag: True}} if op == "exec" else got
+        g.backend.code = code
+        for flag, text in (("sudo_blocked", code_rules.SUDO_NOTICE), ("not_shut", code_rules.GUARD_NOTICE)):
+            await g.say(tool("run_command", command="./setup", network=True) + "!say ok", ("waiting_approval",))
+            await g.answer(await g.card())
+            got = await g.until("idle")
+            assert notices(got)[-1] == text and code_rules.SUDO_SWITCH in text
+    run(data_dir, scenario)
+
+
+def test_the_switch_in_an_older_database(tmp_path):
+    db = Database(tmp_path / "grid.db")
+    db.x("INSERT INTO programs(id, slug, name) VALUES(1, 'a', 'A')")
+    db.x("ALTER TABLE programs DROP COLUMN code_sudo")
+    db.close()
+    db = Database(tmp_path / "grid.db")
+    assert db.one("SELECT code_sudo FROM programs")["code_sudo"] is None
+    db.close()
+
+
+def test_the_name_of_the_switch_is_the_same_everywhere():
+    from cybertron_programd import code
+    assert code.SWITCH == code_rules.SUDO_SWITCH
+    assert "'%s'" % code.SWITCH in (Path(__file__).resolve().parent.parent / "web/js/code-switch.js").read_text(encoding="utf-8")
+
+
 def test_ask_mode_and_always_allow(data_dir, mock_llm):
     async def scenario(g):
         await g.set_up(mock_llm, approval_mode="ask")
@@ -1418,7 +1502,7 @@ def test_the_existing_tables_are_as_before(tmp_path):
     old = sqlite3.connect(":memory:")
     old.executescript(SCHEMA)
     new = Database(tmp_path / "x.db")
-    assert "code_" not in SCHEMA and SCHEMA_VERSION == 1
+    assert "EXISTS code_" not in SCHEMA and SCHEMA_VERSION == 1
     for (name,) in old.execute("SELECT name FROM sqlite_master WHERE type='table'"):
         columns = [r[1:] for r in old.execute("PRAGMA table_info(%s)" % name)]
         assert columns == [tuple(r.values())[1:] for r in new.q("PRAGMA table_info(%s)" % name)], name

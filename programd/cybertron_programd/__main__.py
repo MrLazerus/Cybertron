@@ -4,12 +4,23 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import logging
+import resource
 import signal
 import sys
 
 from .config import load_config
 from .server import serve
+
+
+def no_dumps() -> None:
+    """No memory on the disk when this process, or one that it starts, crashes: the secrets of the program are in there, and
+    a command that may not read them could make that happen. 1 and not 0, because 0 does not stop a dump that the
+    system hands to a program. Who wants one can still say ``ulimit -c``."""
+    with contextlib.suppress(OSError, ValueError):
+        hard = resource.getrlimit(resource.RLIMIT_CORE)[1]
+        resource.setrlimit(resource.RLIMIT_CORE, (1 if hard == resource.RLIM_INFINITY else min(1, hard), hard))
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -27,6 +38,8 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"cybertron_programd: {exc}", file=sys.stderr)
         return 2
+
+    no_dumps()
 
     async def run() -> None:
         stop = asyncio.Event()

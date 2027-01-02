@@ -26,6 +26,10 @@ def made_up(kind: str = "value") -> str:
     return "%s-%s" % (kind, secrets.token_hex(12))
 
 
+ADMIN_TABLES = "CREATE TABLE IF NOT EXISTS admin_triggers(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT, kind TEXT, secret TEXT)"
+HASH = "ab" * 32                # what a web form has: no secret, and looked up as it is
+
+
 class VaultCase(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -34,7 +38,7 @@ class VaultCase(unittest.TestCase):
         self.path = self.root / "data" / "grid.db"
         self.run_dir = self.root / "run"
         self.run_dir.mkdir()
-        self.values = {name: made_up(name) for name in ("key", "header", "variable", "token", "mcpvar")}
+        self.values = {name: made_up(name) for name in ("key", "header", "variable", "token", "mcpvar", "mail", "push", "pem", "worker")}
 
     def put_key(self, store: str, key: bytes | None = None) -> bytes:
         key = key or secretbox.new_key()
@@ -59,6 +63,11 @@ class VaultCase(unittest.TestCase):
         db.x("INSERT INTO resources(program_id, name, kind, env, mcp) VALUES(0, 'srv', 'mcp', '{}', ?)",
              (json.dumps({"transport": "http", "url": "https://mcp.example.test", "headers": {"Authorization": self.values["token"]},
                           "env": {"V": self.values["mcpvar"]}}),))
+        db.x(ADMIN_TABLES)
+        for kind, secret in (("email", self.values["mail"]), ("push", self.values["push"]), ("form", HASH), ("folder", "")):
+            db.x("INSERT INTO admin_triggers(name, kind, secret) VALUES(?, ?, ?)", (kind, kind, secret))
+        db.set_setting("admin_syslog", json.dumps({"on": True, "host": "logs.example.test", "cert": "public", "key": self.values["pem"]}))
+        db.set_setting("admin_worker", json.dumps({"address": "192.0.2.7", "on": True, "token": self.values["worker"]}))
         db.close()
 
     def read(self, db: Database) -> dict:
@@ -66,7 +75,11 @@ class VaultCase(unittest.TestCase):
         own, shared = db.q("SELECT * FROM resources ORDER BY id")
         cfg = json.loads(shared["mcp"])
         return {"key": provider["api_key"], "header": json.loads(provider["headers"])["X-Key"],
-                "variable": json.loads(own["env"])["TOKEN"], "token": cfg["headers"]["Authorization"], "mcpvar": cfg["env"]["V"]}
+                "variable": json.loads(own["env"])["TOKEN"], "token": cfg["headers"]["Authorization"], "mcpvar": cfg["env"]["V"],
+                "mail": db.one("SELECT secret FROM admin_triggers WHERE kind='email'")["secret"],
+                "push": db.one("SELECT secret FROM admin_triggers WHERE kind='push'")["secret"],
+                "pem": json.loads(db.vault.open_setting("admin_syslog", db.get_setting("admin_syslog")))["key"],
+                "worker": json.loads(db.vault.open_setting("admin_worker", db.get_setting("admin_worker")))["token"]}
 
     def on_disk(self, folder: Path | None = None) -> bytes:
         return b"".join(p.read_bytes() for p in (folder or self.root / "data").rglob("*") if p.is_file())
@@ -92,6 +105,63 @@ class MigrationTests(VaultCase):
         own = json.loads(db.raw("SELECT env FROM resources WHERE id=1")[0]["env"])
         self.assertEqual(own["EMPTY"], "")                      # nothing to hide, and "no value" stays visible
         self.assertEqual(list(own), ["TOKEN", "EMPTY"])
+
+    def test_the_secrets_of_the_admin_features_are_moved_over(self):
+        self.fill_plain()
+        self.put_key("local")
+        db = self.open()
+        stored = {row["kind"]: row["secret"] for row in db.raw("SELECT kind, secret FROM admin_triggers")}
+        self.assertTrue(secretbox.is_token(stored["email"]) and secretbox.is_token(stored["push"]))
+        self.assertEqual((stored["form"], stored["folder"]), (HASH, ""))
+        for name, field in (("admin_syslog", "key"), ("admin_worker", "token")):
+            kept = json.loads(db.get_setting(name))
+            self.assertTrue(secretbox.is_token(kept.pop(field)))
+            self.assertTrue(kept["on"])                         # the rest stays readable
+        self.assertEqual(self.read(db), self.values)
+
+    def test_the_secrets_of_the_admin_features_are_kept_out_of_texts(self):
+        """Of a program, and of the log. Also in a database without the tables of these features."""
+        lines = [secrets.token_hex(32) for _ in range(3)]
+        self.values["pem"] = "\n".join(["-----BEGIN X-----", *lines, "-----END X-----"])
+        self.values["worker"] = "12." + secrets.token_hex(24)
+        self.fill_plain()
+        self.put_key("local")
+        db = self.open()
+        guard = secret_guard.Guard(db)
+        for value in (self.values["mail"], self.values["push"], self.values["worker"], self.values["worker"][3:], *lines):
+            for program in (None, 1):
+                self.assertEqual(guard.text("it is %s." % value, program), "it is [secret hidden].")
+        self.assertEqual(guard.text("form " + HASH, 1), "form " + HASH)
+        before, new = guard.stamp(), made_up("push")
+        db.x("UPDATE admin_triggers SET secret=? WHERE kind='push'", (db.vault.seal_trigger(new),))
+        self.assertNotEqual(guard.stamp(), before)              # so what was stored earlier is gone through again
+        self.assertEqual(guard.text("it is " + new, 1), "it is [secret hidden]")
+        newer = made_up("push")
+        db.x("UPDATE admin_triggers SET secret=? WHERE kind='push'", (db.vault.seal_trigger(newer),))
+        with mock.patch.object(guard, "_make", side_effect=sqlite3.OperationalError("busy")), self.assertLogs("cybertron.secrets", "ERROR"):
+            guard.of(None)
+        self.assertEqual(guard.text("it is " + newer), "it is [secret hidden]")
+        self.assertEqual(guard.latest.text("it is " + newer), "it is [secret hidden]")     # what the log uses
+        db.vault._set("locked", "no key")
+        self.assertEqual(guard.text("still works", 1), "still works")
+        db.x("DROP TABLE admin_triggers")
+        self.assertEqual([purpose for purpose, _ in db.vault.of_admin(False)], ["syslog.key", "worker.token"])
+
+    def test_a_database_of_the_version_that_encrypted_only_the_others(self):
+        self.fill_plain()
+        self.put_key("local")
+        with mock.patch.object(vault, "TABLES", vault.TABLES[:2]), mock.patch.object(vault, "SETTINGS", {}):
+            db = self.open()
+            self.assertTrue(db.vault.clean())
+            ring = db.get_setting(vault.RING)
+            db.close()
+        self.assertIn(self.values["mail"].encode(), self.on_disk())
+        db = self.open()
+        self.assertEqual((db.vault.state, db.get_setting(vault.RING)), ("ready", ring))
+        self.assertFalse(db.vault.cleaned())                    # the old values may still be in the free pages
+        self.assertTrue(db.vault.clean())
+        self.assert_nothing_plain()
+        self.assertEqual(self.read(db), self.values)
 
     def test_doing_it_again_changes_nothing(self):
         self.fill_plain()
@@ -286,7 +356,11 @@ class KeyTests(VaultCase):
         (self.run_dir / "local.key").unlink()
         db = self.open()
         gone = db.vault.reset()
-        self.assertEqual({(one["kind"], one["name"]) for one in gone}, {("provider", "one"), ("resource", "site"), ("resource", "srv")})
+        self.assertEqual({(one["kind"], one["name"]) for one in gone}, {("provider", "one"), ("resource", "site"), ("resource", "srv"), ("trigger", "email"),
+                                                                       ("trigger", "push"), ("syslog", ""), ("worker", "")})
+        self.assertEqual([one["fields"] for one in gone[3:]], [["password or key"], ["password or key"], ["private key"], ["token"]])
+        self.assertEqual([row["secret"] for row in db.raw("SELECT secret FROM admin_triggers ORDER BY id")], ["", "", HASH, ""])
+        self.assertEqual(json.loads(db.get_setting("admin_worker")), {"address": "192.0.2.7", "on": True, "token": ""})
         self.assertEqual(db.one("SELECT api_key, headers FROM providers"), {"api_key": "", "headers": "{}"})
         self.assertEqual(json.loads(db.one("SELECT env FROM resources WHERE id=1")["env"]), {"EMPTY": ""})
         self.put_key("local")
@@ -333,6 +407,7 @@ class CopyTests(VaultCase):
             conn.execute("ALTER TABLE %s DROP COLUMN %s" % (table, column))
         conn.execute("INSERT INTO messages(program_id, role, kind, content, created_at) VALUES(1, 'user', 'text', ?, 'x')", (self.values["key"],))
         conn.execute("DROP TABLE audit")
+        conn.execute("DROP TABLE admin_triggers")
         conn.commit()
         conn.close()
         self.put_key("local")
@@ -519,6 +594,8 @@ class KeeperTests(VaultCase):
         self.put_key("host")
         self.grid.db.x("DELETE FROM providers")
         self.grid.db.x("DELETE FROM resources")
+        self.grid.db.x("DELETE FROM admin_triggers")
+        self.grid.db.x("DELETE FROM settings WHERE key LIKE 'admin_%'")
         self.tick()
         (self.run_dir / "host.key").unlink()
         self.grid.db = self.open()

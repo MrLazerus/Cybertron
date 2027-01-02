@@ -59,6 +59,7 @@ _SLUG_MAX = 24
 EDITABLE = (
     "name", "role", "color", "provider_id", "model", "approval_mode", "allowed_tools",
     "allow_sudo", "allow_internet", "max_steps", "host_gpu_tools", "outside_cards",
+    "code_sudo",
 )
 GPU_IS_ON = "Use GPU is on, and a program with sudo cannot run beside it. Turn Use GPU off in Settings first."
 NEVER_AUTO = ("This program was made from a team template. It can ask first, or ask before anything leaves Cybertron, but it "
@@ -692,6 +693,8 @@ class ProgramService:
             changes["allow_internet"] = 1 if as_bool(data, "allow_internet") else 0
         if "host_gpu_tools" in data:
             changes["host_gpu_tools"] = 1 if as_bool(data, "host_gpu_tools") else 0
+        if "code_sudo" in data:
+            changes["code_sudo"] = 1 if as_bool(data, "code_sudo") else 0
         network = None
         if "local_network" in data:
             try:
@@ -704,8 +707,9 @@ class ProgramService:
         if paused is False:
             self._refuse_resume(program_id)
         changes = {k: v for k, v in changes.items() if row.get(k) != v or (slug, k) in self._unsure}
-        if changes.get("host_gpu_tools") == 0 and not row.get("host_gpu_tools"):
-            del changes["host_gpu_tools"]       # NULL is off, too
+        for key in ("host_gpu_tools", "code_sudo"):
+            if changes.get(key) == 0 and not row.get(key):
+                del changes[key]                # NULL is off, too
         unsure = set(self._unsure)
         opens = (mode != "auto" and serialize.OUTSIDE in (mode, before) and not outside.reaches_out(row)
                  and bool(changes.get("allow_sudo") or changes.get("allow_internet") or network))
@@ -810,6 +814,8 @@ class ProgramService:
         rest = {k: v for k, v in changes.items() if k not in ("allow_sudo", "allow_internet")}
         if rest:
             self._store_fields(row, rest)
+            if "code_sudo" in rest:
+                ctx.audit.log("user", "program.code_sudo", {"slug": slug, "value": "on" if rest["code_sudo"] else "off"})
             if "host_gpu_tools" in rest:
                 ctx.audit.log("user", "program.host_gpu_tools", {"slug": slug, "value": "on" if rest["host_gpu_tools"] else "off"})
                 if not rest["host_gpu_tools"] and (ender := getattr(ctx.runtime, "expire_gpu_approvals", None)) is not None:

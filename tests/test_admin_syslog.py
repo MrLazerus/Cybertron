@@ -10,8 +10,10 @@ import unittest
 from unittest import mock
 
 from admin_tls_support import OPENSSL, Authority, Collector, until
+from admin_runtime_support import locked, on_disk
 from test_foundation_support import Harness
 
+from cybertron import secretbox
 from cybertron.admin import syslog
 
 LINE = re.compile(
@@ -171,6 +173,44 @@ class ForwardTests(unittest.IsolatedAsyncioTestCase):
         await until(lambda: len(col.lines) > before)
         await self.save({"key": "", "cert": ""})
         self.assertFalse((await self.h.call("GET", "/api/admin/syslog"))["has_key"])
+
+    async def test_the_private_key_is_stored_encrypted_and_waits_while_locked(self):
+        col = await self.collector(client_ca=self.ca.folder / "ca.pem")
+        cert, key = (p.read_text() for p in self.client)
+        await self.save(self.body(col, cert=cert, key=key))
+        db = self.h.ctx.db
+        stored = json.loads(db.get_setting("admin_syslog"))
+        self.assertTrue(secretbox.is_token(stored["key"]))
+        self.assertEqual(stored["host"], "localhost")
+        self.assertNotIn(key.splitlines()[3].encode(), on_disk(self.h.ctx))
+        await until(lambda: col.lines)
+        with locked(self.h.ctx):
+            before = len(col.lines)
+            await self.log._disconnect()
+            self.tick(1)
+            await until(lambda: self.log.status()["error"])
+            self.assertIn("locked", self.log.status()["error"])
+            self.assertEqual((len(col.lines), self.log.secrets()), (before, []))
+            self.assertNotIn("cybsec1", json.dumps(await self.h.call("GET", "/api/admin/syslog")))
+            await self.save({"max_mb": 7})                                  # the rest can be changed
+            await self.save({"cert": self.stranger[0].read_text()}, expect=400)
+            await self.save({"key": stored["key"]}, expect=400)
+            await self.save({"cert": cert, "key": key}, expect=503)
+            self.assertEqual(json.loads(db.get_setting("admin_syslog"))["key"], stored["key"])
+        await until(lambda: len(col.lines) > before)                        # by itself
+        self.assertEqual(self.log.config()["max_mb"], 7)
+
+    async def test_a_key_that_was_given_up(self):
+        cert, key = (p.read_text() for p in self.client)
+        await self.save({"on": True, "host": "localhost", "cert": cert, "key": key})
+        db = self.h.ctx.db
+        db.set_setting("admin_syslog", json.dumps({**json.loads(db.get_setting("admin_syslog")), "key": ""}))
+        self.log.secrets_changed()
+        self.assertIn("Enter it again", (await self.h.call("POST", "/api/admin/syslog/test", {}))["text"])
+        await self.save({"on": True}, expect=400)
+        self.assertFalse((await self.save({"contents": False}))["contents"])        # less can be sent at once
+        await self.save({"on": False, "cert": cert})                        # but it can be switched off
+        await self.save({"on": True, "cert": cert, "key": key})
 
     async def test_a_pair_that_does_not_fit(self):
         body = {"host": "localhost", "cert": self.client[0].read_text(), "key": self.stranger[1].read_text()}

@@ -203,6 +203,7 @@ def test_a_rule_that_cannot_be_checked_refuses(data_dir, mock_llm):
 def test_a_rule_that_comes_while_a_card_waits(data_dir, mock_llm):
     async def scenario(g):
         await ready(g, mock_llm, approval_mode="ask")
+        await g.call("PUT", "/api/programs/%d" % g.program["id"], {"code_sudo": True})
         await g.say(tool("run_command", command="sudo ls") + "!say ok", ("waiting_approval",))
         card = await g.card()
         await add(g, "Never run sudo")

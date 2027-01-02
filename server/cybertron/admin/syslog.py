@@ -31,7 +31,7 @@ from typing import Any
 from cybertron_common import hostgpu
 from cybertron_common.toolspecs import TOOL_CLASS
 
-from .. import __version__, secret_requests, serialize, team_tools
+from .. import __version__, secret_requests, serialize, team_tools, vault
 from ..api_util import ApiError, as_bool, as_int, as_str, json_response, read_json
 from ..tools_server import SERVER_TOOL_NAMES
 from . import Feature, machines
@@ -153,6 +153,8 @@ def make_context(cfg: dict) -> ssl.SSLContext:
     else:
         context.check_hostname = False
         context.verify_mode = ssl.CERT_NONE
+    if cfg.get("cert") and not cfg.get("key"):
+        raise ValueError("The private key of the client certificate is missing. Enter it again.")
     if cfg.get("cert"):
         # OpenSSL takes the pair from a file only. It is private, and gone before anything else happens.
         fd, path = tempfile.mkstemp(prefix="cybertron-syslog-")
@@ -244,14 +246,22 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
     # -- settings --------------------------------------------------------------------------------
     def config(self) -> dict:
         if self._cfg is None:
-            stored = serialize.loads(self.db.get_setting(SETTING), {})
+            stored = serialize.loads(self.db.vault.open_setting(SETTING, self.db.get_setting(SETTING)), {})
             self._cfg = {**DEFAULTS, **{k: v for k, v in stored.items() if k in DEFAULTS}} if isinstance(stored, dict) else dict(DEFAULTS)
         return self._cfg
 
     def secrets(self) -> list[str]:
         key = self.config()["key"]
+        if vault.unreadable(key):
+            return []
         # The lines of the key's middle too: a piece of it is as bad as all of it.
         return [key, *[line for line in key.splitlines() if "-----" not in line]] if key else []
+
+    def secrets_changed(self) -> None:
+        self._cfg = None
+        self._pause = self.retry[0]
+        self._changed.set()                     # a connection that waits for its key is tried at once
+        self._tell()
 
     def wants(self, category: str) -> bool:
         cfg = self.config()
@@ -328,6 +338,8 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
                 await asyncio.wait_for(writer.wait_closed(), 2)
 
     async def _connect(self, cfg: dict) -> tuple[asyncio.StreamReader, asyncio.StreamWriter]:
+        if vault.unreadable(cfg["key"]):
+            raise ValueError(self.db.vault.why())
         context = await asyncio.to_thread(make_context, cfg)
         found = await asyncio.wait_for(asyncio.open_connection(
             cfg["host"], cfg["port"], ssl=context, server_hostname=cfg["host"], ssl_handshake_timeout=CONNECT_SECONDS), CONNECT_SECONDS)
@@ -491,7 +503,10 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
         for key in ("ca", "cert", "key"):       # absent: unchanged; "": removed
             if body.get(key) is not None:
                 new[key] = as_str(body, key, max_len=MAX_PEM)
-        if new["cert"] and not new["key"]:
+                if vault.unreadable(new[key]):          # looks like one of our encrypted values
+                    raise ApiError(400, "%s is not valid" % key)
+        lost = bool(old["cert"]) and not old["key"] and not new["key"] and new["cert"] == old["cert"]      # given up under Settings > Stored secrets
+        if new["cert"] and not new["key"] and not (lost and body.get("on") is not True):      # it can still be switched off, or told to send less
             raise ApiError(400, "A client certificate needs its private key.")
         if new["key"] and not new["cert"]:
             if body.get("key"):
@@ -499,8 +514,12 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
             new["key"] = ""
         if new["on"] and not new["host"]:
             raise ApiError(400, "Enter the collector's name or address first.")
+        locked = vault.unreadable(new["key"])           # it stays as it is, and whether it fits cannot be said now
+        unchecked = locked or lost
+        if locked and new["cert"] != old["cert"]:
+            raise ApiError(400, "Enter the private key together with the new certificate.")
         try:
-            make_context(new)
+            make_context({**new, "cert": ""} if unchecked else new)
         except ValueError as exc:
             raise ApiError(400, str(exc)) from None
         return new
@@ -510,12 +529,12 @@ CREATE TABLE IF NOT EXISTS admin_syslog_queue(id INTEGER PRIMARY KEY AUTOINCREME
 
     async def _put_settings(self, request: Any) -> Any:
         new = self._changed_config(await read_json(request))
-        old = self.config()
+        old, stored = self.config(), self.admin.sealed(self.db.vault.seal_setting, SETTING, new)
         entry = {k: new[k] for k in ("on", "host", "port", "verify", "contents", "categories", "max_mb")}
         entry["client_certificate"] = bool(new["cert"])
         if old["on"] and not new["on"]:
             self.admin.log("user", "syslog.settings", entry)        # so that the collector hears of it, if it is there
-        self.db.set_setting(SETTING, json.dumps(new))
+        self.db.set_setting(SETTING, stored)
         self._cfg = None
         if not new["contents"] or any(new[key] != old[key] for key in ("host", "port", "ca", "verify")):
             # What was agreed to was this collector, for as long as the switch is on. It holds for what still waits, too.

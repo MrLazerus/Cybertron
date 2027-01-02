@@ -52,6 +52,7 @@ class Guard:
         rows = [[tuple(row.values()) for row in db.raw(sql)] for sql in (
             "SELECT id, api_key, headers FROM providers ORDER BY id", "SELECT id, program_id, env, mcp, delivery FROM resources ORDER BY id",
             "SELECT kind, ref, program_ids FROM shared_audience ORDER BY kind, ref")]
+        rows.append(db.vault.of_admin(False))
         return hashlib.sha256(repr((db.vault.state == "ready", rows)).encode("utf-8", "replace")).hexdigest()
 
     def _load(self) -> None:
@@ -70,8 +71,15 @@ class Guard:
             secret_values(self._readable(cfg.get("env")), found)
             rows.append((row["id"], row["program_id"] or 0, found, row["delivery"] != "server"))
             rows.append((row["id"], row["program_id"] or 0, header_values(self._readable(cfg.get("headers"))), False))
-        self._rows, self._made, self._named, self._stamp = rows, {}, {}, stamp
+        for purpose, value in self.db.vault.of_admin(True):             # of the admin features: no program has them
+            value, found = self._good(value), {}
+            secret_values({"PASSWORD": value}, found)
+            if purpose == "worker.token":                               # also without the number in front of it
+                secret_values({"PASSWORD": value.partition(".")[2]}, found)
+            rows.append((None, None, found, False))
+        self._rows, self._made, self._named, self._stamp = rows, {}, {}, None
         self.latest = self._made[None] = self._make(None)
+        self._stamp = stamp                     # last: when that failed, the next one tries again
 
     @staticmethod
     def _good(value: Any) -> str:

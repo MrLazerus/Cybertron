@@ -9,7 +9,9 @@ import unittest
 
 import aiohttp
 from admin_link_support import open_link, paired
-from admin_runtime_support import RuntimeCase, tool_call, wait_until
+from admin_runtime_support import RuntimeCase, locked, on_disk, tool_call, wait_until
+
+from cybertron import secretbox
 
 DONE = {"content": "All done."}
 
@@ -52,6 +54,44 @@ class Cluster(RuntimeCase):
 
 
 class JobTests(Cluster):
+    async def test_the_token_is_stored_encrypted_and_stays_here_while_locked(self):
+        await self.join()
+        db = self.other.ctx.db
+        stored, token = json.loads(db.get_setting("admin_worker")), self.worker.config()["token"]
+        self.assertTrue(secretbox.is_token(stored["token"]))
+        self.assertFalse(secretbox.is_token(token))
+        self.assertIn(token, self.worker.secrets())
+        self.assertNotIn(token.encode(), on_disk(self.other.ctx))
+        asked, real = [], self.worker._open
+
+        def opened(cfg, *args, **more):
+            asked.append(cfg["token"])
+            return real(cfg, *args, **more)
+        self.worker._open = opened
+        with locked(self.other.ctx):
+            await wait_until(lambda: self.worker.state == "problem", 10)
+            self.assertIn("locked", self.worker.problem)
+            before = len(asked)
+            self.worker._poke()
+            await asyncio.sleep(0.3)
+            self.assertEqual((len(asked), self.worker.secrets()), (before, []))
+            await self.other.call("PUT", "/api/admin/machines/worker", {"program_id": self.other.pid})
+            self.assertEqual(json.loads(db.get_setting("admin_worker"))["token"], stored["token"])
+        self.assertEqual([one for one in asked if one.startswith("cybsec1")], [])
+        self.other.stub.script += [{"content": "42"}]
+        self.assertEqual((await self.ended((await self.job())["id"]))["result"], "42")
+
+    async def test_pairing_while_locked_does_not_use_up_the_link(self):
+        link = (await self.call("POST", "/api/admin/devices/code", {"kind": "machine"}, expect=201))["link"]
+        body = {"link": link, "name": "Big box", "program_id": self.other.pid}
+        provider = {"name": "K", "base_url": self.stub.base_url, "model": "m", "api_key": "made-up-" * 3}
+        await self.other.call("POST", "/api/providers", provider, expect=201)           # so that there is something to lock
+        with locked(self.other.ctx):
+            await self.other.call("POST", "/api/admin/machines/worker/pair", body, expect=503)
+        self.other.ctx.db.x("INSERT INTO admin_work(remote_id, title, status, result, reported) VALUES(7, 'Old', 'done', 'for somebody else', 0)")
+        await self.other.call("POST", "/api/admin/machines/worker/pair", body, expect=201)
+        self.assertEqual(self.worker._unreported(), [])
+
     async def test_a_job_there_and_back(self):
         await self.join()
         self.grid.put("scout", "/home/program-scout/data/apples.csv", b"1\n2\n3\n")

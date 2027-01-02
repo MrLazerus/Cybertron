@@ -9,9 +9,11 @@ approval. When the network cannot be cut off, a command without that is refused,
 it can change files only in the project folder, in a temporary folder and in a cache of its own, and cannot read
 passwords and keys; ``wide`` and ``private`` lift one of these each, again only after an approval.
 
-No command is given the secrets of the program's resources, and one without network cannot read the files they are in. One with
-network is not in the sandbox and could open them like any other program of this user. It starts from a clean shell, so that what an
-earlier command left in start files, in ``~/bin`` or in the hooks of a repository does not run in it (code_guard.py). And
+No command is given the secrets of the program's resources, and none can read the files they are in. One with network is not in
+the sandbox, but offline.py keeps these files, unix sockets and the other processes of the program from it, and with that also
+``sudo``. Only ``sudo: true``, a switch in the program's settings, takes that away: such a command can do all that this user
+can. A command with network starts from a clean shell, so that what an earlier command left in start files, in ``~/bin`` or
+in the hooks of a repository does not run in it (code_guard.py). And
 nothing of a command without network is still running by then: offline.py ends all of it. Commands run one after the
 other, and what an earlier one has changed is looked at, and has to be known to the user, right before one with network.
 
@@ -26,6 +28,7 @@ import fnmatch
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import signal
@@ -44,7 +47,7 @@ from .code_files import HomeFiles
 from .code_guard import Report, Watch, addresses, git_settings
 from .config import Config
 from .files import PathOutsideHome, confine_to_home, list_entries
-from .offline import CHECK_OK, MARK
+from .offline import CHECK_OK, MARK, NETWORK
 from .result import ToolError, ToolResult, fail
 from .shell import ShellManager, _kill_group, terminate_group, wait_exit
 
@@ -79,6 +82,7 @@ OFFLINE_END_S = 8               # for a stopped command without network; offline
 LEFT_WAIT_S = 3
 THREADS = 16                    # of programd, from the first command on
 MARKER = "code-offline-"        # a file in the run folder: something may be left of a command. gridctl removes it after a stop
+REPORT = "code-not-started-"
 LEFT_OVER = ("Not run: an earlier command without network could not be ended completely, and what is left of it could act through this one. "
              "Ask the user to stop this program and start it again.")
 TOO_MANY = ("Not run: there are too many files in the home folder to check whether an earlier command left something that would run with network. "
@@ -86,6 +90,13 @@ TOO_MANY = ("Not run: there are too many files in the home folder to check wheth
 NOT_SEEN = ("Not run: it could not be checked completely whether an earlier command left something in the home folder that would run with network. "
             "This is in the way: %s. Tell the user, or remove it if it is not needed.")
 IN_RUN_DIR = "Not run: this command could change the files by which Cybertron notices what is left of a command."
+# The name of the switch: also in web/js/code-switch.js, and in code_rules.py of the server.
+SWITCH = "Sudo in Code tab commands with network"
+NO_SUDO = ("[sudo is blocked for Code tab commands with network. The user can allow it in the Settings tab of this program, under Code tab, with the "
+           "switch \"%s\". Tell the user that, and do not look for another way.]" % SWITCH)
+NOT_SHUT = ("[This command was not run, because the stored secrets could not be kept from it on this system. The user can run such commands all the "
+            "same with the switch \"%s\" in the Settings tab of this program, under Code tab. They can then read the stored secrets.]" % SWITCH)
+_SUDO_SAID = re.compile(r"^(?:\S*/)?(?:sudo|pkexec|su|doas): |^pkexec must be setuid root", re.M)
 CHANGED = "Not run: files changed that are run or read by other tools later, and the user has not seen that yet."
 
 
@@ -103,11 +114,13 @@ class CodeShell(ShellManager):
         self.policy: dict = {}              # these three are set just before each command
         self.more_env: dict[str, str] = {}
         self.marker = ""
+        self.report = ""                    # with network: this file is there when the command was not started
         self.going: dict[str, asyncio.subprocess.Process] = {}      # marker -> its offline.py, until that has ended
 
     def _argv(self, script: str) -> list[str]:
         if not self.offline:
-            return [self.bash, "--noprofile", "--norc", "-c", script]
+            plain = [self.bash, "--noprofile", "--norc", "-c", script]
+            return [sys.executable, "-I", "-S", str(OFFLINE), NETWORK + self.report, json.dumps(self.policy), "--", *plain] if self.policy else plain
         # -I -S: nothing in the program's home can get into the helper before the filter is in place.
         return [sys.executable, "-I", "-S", str(OFFLINE), MARK + self.marker, json.dumps(self.policy), "--", *super()._argv(script)]
 
@@ -129,6 +142,11 @@ class CodeShell(ShellManager):
             env["PATH"] = SYSTEM_PATH
         env.update(self.more_env)
         return env
+
+
+def can_guard() -> bool:
+    """A program only ever runs on Linux. Elsewhere this is a simulation or a test, without secrets and without a way to hide them."""
+    return sys.platform.startswith("linux")
 
 
 def _still_ending() -> bool:
@@ -383,13 +401,22 @@ class CodeTools:
         run_dir = Path(os.path.realpath(self.cfg.socket_path.parent))
         if any(run_dir.is_relative_to(os.path.realpath(place)) for place in write):
             raise ToolError(IN_RUN_DIR)
-        # The secrets of resources, in both places (config.py), whatever else was approved. Also when a file is not there
-        # yet: it can be written while the command runs.
-        hide = {os.path.realpath(path) for path in (self.cfg.env_file, self.cfg.run_env_file) if path is not None}
+        hide = self._secret_files()
         if args.get("private") is not True:
             for name in PRIVATE:
                 hide |= {str(self.home / name), os.path.realpath(self.home / name)}
         return {"home": str(self.home), "write": sorted(write), "hide": sorted(hide - {"/", str(self.home)})}
+
+    def _secret_files(self) -> set[str]:
+        """The secrets of resources, in both places (config.py), whatever else was approved. Also when a file is not there
+        yet: it can be written while the command runs."""
+        return {os.path.realpath(path) for path in (self.cfg.env_file, self.cfg.run_env_file) if path is not None}
+
+    def _network_policy(self, args: dict) -> dict:
+        """What a command with network is kept from. Empty: from nothing, because the user has switched that on."""
+        if args.get("sudo") is True or not can_guard():
+            return {}
+        return {"hide": sorted(self._secret_files()), "ports": [self.cfg.cdp_port] if 0 < self.cfg.cdp_port < 65536 else []}
 
     async def _op_later(self, call_id: str, args: dict, changes: list) -> ToolResult:
         """Files that run later, and have changed. ``known``: those that the user has been shown, as [path, version], which are
@@ -645,7 +672,9 @@ class CodeTools:
             await asyncio.to_thread(self.watch.begin)
             # npm would otherwise write to its folder in the home folder each time, and complain.
             more = {**self._places(), "npm_config_logs_max": "0", "npm_config_update_notifier": "false"}
-        policy = {} if network else await asyncio.to_thread(self._policy, args)
+        if network:
+            await self._all_threads()
+        policy = self._network_policy(args) if network else await asyncio.to_thread(self._policy, args)
         try:
             timeout = int(args.get("timeout_s") or 120)
         except (TypeError, ValueError):
@@ -655,6 +684,7 @@ class CodeTools:
         try:
             shell.policy, shell.more_env = policy, more
             shell.marker = "" if network else self._new_marker()
+            shell.report = str(self.cfg.socket_path.parent / (REPORT + secrets.token_hex(16))) if network and policy else ""
             started = False
             self._ran.add(call_id)
             try:
@@ -672,6 +702,16 @@ class CodeTools:
             self._settle()
             await asyncio.to_thread(self._compare, folder, before, changes)
         result.meta.update(self._named(await asyncio.to_thread(self.watch.changed)))
+        if network and policy:
+            if os.path.exists(shell.report):
+                with contextlib.suppress(OSError):
+                    os.unlink(shell.report)
+                self._ran.discard(call_id)
+                result.ok, result.text = False, result.text + "\n" + NOT_SHUT
+                result.meta["not_shut"] = True
+            elif result.meta.get("exit_code") != 0 and _SUDO_SAID.search(result.text):
+                result.text += "\n" + NO_SUDO
+                result.meta["sudo_blocked"] = True
         return result
 
     def _snapshot(self, folder: Path, stop: threading.Event | None = None) -> dict[Path, tuple] | None:

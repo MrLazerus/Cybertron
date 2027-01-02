@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import os
+import resource
 import shutil
 import signal
 import struct
@@ -49,9 +50,9 @@ def closed(path, mode=0):
         path.chmod(before)
 
 
-def run_filter(program, arch, number, arg0=0, arg1=0):
+def run_filter(program, arch, number, arg0=0, arg1=0, arg2=0, arg3=0):
     """What the kernel does with the filter, for one system call."""
-    data = struct.pack("<IIQ6Q", number, arch, 0, arg0, arg1, 0, 0, 0, 0)
+    data = struct.pack("<IIQ6Q", number, arch, 0, arg0, arg1, arg2, arg3, 0, 0)
     acc = at = 0
     for _ in range(1000):
         op, yes, no, k = program[at]
@@ -62,6 +63,8 @@ def run_filter(program, arch, number, arg0=0, arg1=0):
             at += yes if acc == k else no
         elif op == 0x35:
             at += yes if acc >= k else no
+        elif op == 0x45:
+            at += yes if acc & k else no
         elif op == 0x54:
             acc &= k
         elif op == 0x06:
@@ -334,6 +337,204 @@ class FilterTests(unittest.TestCase):
         self.assertEqual(out.stdout.split("\n")[:10], ["101", "101", "101", "b'x'", "child", "shut", "shut", "shut", "['m']", "1"], out.stderr)
 
 
+@contextlib.contextmanager
+def no_kernel(**functions):
+    """Everything around the system calls, on any system. ``functions``: of offline.py, what they do instead."""
+    with contextlib.ExitStack() as stack:
+        for name, effect in {"_prctl": lambda *a: 0, "_enter": lambda *a: None, "_landlock_version": lambda: 4, "verify_network": lambda *a: None,
+                             "_sees_parent": lambda: True, "_tasks": lambda pid: [pid], "_reached": lambda pid: False, **functions}.items():
+            stack.enter_context(mock.patch.object(offline, name, side_effect=effect))
+        stack.enter_context(mock.patch.object(offline.platform, "machine", return_value="x86_64"))
+        stack.enter_context(mock.patch.object(sys, "platform", "linux"))
+        stack.enter_context(mock.patch.object(sys, "stderr", io.StringIO()))
+        yield stack.enter_context(mock.patch.object(os, "execv"))
+
+
+class NetworkGuardTests(unittest.TestCase):
+    """A command with network: kept from the secrets, and from everything that could fetch them for it."""
+    POLICY = {"hide": ["/etc/made-up/a.env", "/run/made-up/a.env"], "ports": [9222]}
+
+    def test_which_sockets(self):
+        for machine, (sock, pair, _, fine) in FilterTests.NUMBERS.items():
+            program, arch = offline.build_network_filter(machine), offline.ARCHES[machine][0]
+            with self.subTest(machine):
+                for family in range(64):
+                    self.assertEqual(run_filter(program, arch, sock, family, 1, 0), ALLOW if family in (2, 10, 16) else ERRNO | 13, family)
+                self.assertEqual(run_filter(program, arch, sock, 1 | 5 << 32), ERRNO | 13)         # the kernel looks at the lower half only
+                for family in (2, 10):
+                    for protocol, want in ((0, ALLOW), (6, ALLOW), (17, ALLOW), (255, ALLOW), (256, ERRNO | 93), (262, ERRNO | 93), (0xFFFFFFFF, ERRNO | 93)):
+                        self.assertEqual(run_filter(program, arch, sock, family, 1, protocol), want, (family, protocol))
+                for family, kind, good in ((1, 1, True), (1, 5, True), (1, 2, False), (1, 2 | 0o4000, False), (2, 1, False)):
+                    self.assertEqual(run_filter(program, arch, pair, family, kind), ALLOW if good else ERRNO | 1, (family, kind))
+                for number in fine:
+                    self.assertEqual(run_filter(program, arch, number, 2), ALLOW, number)
+                self.assertEqual(run_filter(program, arch, 425), ERRNO | 38)                        # io_uring_setup
+
+    def test_no_connection_with_the_first_packet(self):
+        sends = {"x86_64": ((44, 3), (46, 2), (307, 3)), "aarch64": ((206, 3), (211, 2), (269, 3))}
+        for machine, calls in sends.items():
+            program, arch = offline.build_network_filter(machine), offline.ARCHES[machine][0]
+            for number, at in calls:
+                for flags, want in ((0, ALLOW), (0x4000, ALLOW), (0x20000000, ERRNO | 95), (0x20004000, ERRNO | 95)):
+                    self.assertEqual(run_filter(program, arch, number, *(flags if n == at else 0 for n in range(4))), want, (number, flags))
+
+    def test_signals_for_others(self):
+        """One of them makes a Node process open its debugger, and a crash can leave the memory of programd on the disk."""
+        calls = {"x86_64": ((62, 1), (200, 1), (234, 2), (129, 1), (297, 2)), "aarch64": ((129, 1), (130, 1), (131, 2), (138, 1), (240, 2))}
+        rest = {"x86_64": (302, 72, 16), "aarch64": (261, 25, 29)}
+        refused = ERRNO | 1
+        for machine in calls:
+            arch, (prlimit, fcntl, ioctl) = offline.ARCHES[machine][0], rest[machine]
+            for scoped in (False, True):
+                program = offline.build_network_filter(machine, (700, 41), (700, 702), scoped)
+                for number, at in calls[machine]:
+                    def send(target, what, high=0):
+                        args = [(target & 0xFFFFFFFF) | high, 5000, 5000]       # noqa: B023
+                        args[at] = what | high                                  # noqa: B023
+                        return run_filter(program, arch, number, *args)         # noqa: B023
+                    for high in (0, 1 << 32):
+                        for target in (700, 41, 702, -1, -700, -41):
+                            self.assertEqual(send(target, 15, high), refused, (number, target))
+                        for target in (0, 42, 701, -42):
+                            self.assertEqual([send(target, what, high) for what in (0, 2, 9, 15, 17)], [ALLOW] * 5, (number, target))
+                            self.assertEqual(send(target, 10, high), ALLOW if scoped else refused)         # SIGUSR1
+                self.assertEqual([run_filter(program, arch, prlimit, pid) for pid in (0, 700, 5)], [ALLOW, refused, refused])
+                other = ALLOW if scoped else refused
+                self.assertEqual([run_filter(program, arch, fcntl, 3, what) for what in (1, 8, 10, 15)], [ALLOW, other, other, other])
+                self.assertEqual([run_filter(program, arch, ioctl, 3, what) for what in (0x5401, 0x8901, 0x8902)], [ALLOW, other, other])
+                self.assertEqual(run_filter(program, arch, 424), ALLOW if scoped else ERRNO | 38)
+                self.assertEqual(run_filter(program, arch, offline.ARCHES[machine][1], 1), ERRNO | 13)     # and the rest still counts
+            with self.assertRaisesRegex(OSError, "too many threads"):
+                offline.build_network_filter(machine, (700,), tuple(range(1000, 1300)))
+
+    def test_no_memory_on_the_disk_after_a_crash(self):
+        out = subprocess.run([sys.executable, "-c", "import resource\nfrom cybertron_programd.__main__ import no_dumps\nno_dumps()\n"
+                              "print(resource.getrlimit(resource.RLIMIT_CORE)[0])"], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)})
+        self.assertEqual(out.stdout.strip(), "1" if resource.getrlimit(resource.RLIMIT_CORE)[1] != 0 else "0", out.stderr)
+
+    def test_other_architectures_and_jumps(self):
+        for machine in FilterTests.NUMBERS:
+            program = offline.build_network_filter(machine, tuple(range(2, 12)), tuple(range(1000, 1200)))
+            for arch in (0x40000003, 0x40000028, 0):
+                self.assertEqual(run_filter(program, arch, 1), ERRNO | 1)
+            self.assertEqual(program[-1][0], 0x06)
+            for at, (op, yes, no, _) in enumerate(program):
+                if op in (0x15, 0x35, 0x45):
+                    self.assertLess(at + 1 + max(yes, no), len(program))
+        self.assertEqual(run_filter(offline.build_network_filter("x86_64"), offline.ARCHES["x86_64"][0], 0x40000029, 2), ERRNO | 1)
+
+    def test_what_the_domain_is_about(self):
+        base = Path(os.path.realpath(tempfile.mkdtemp(prefix="ct")))
+        self.addCleanup(shutil.rmtree, base, True)
+        for name in ("keys/a.env", "keys/b.conf", "other"):
+            (base / name).parent.mkdir(exist_ok=True)
+            (base / name).write_text("x")
+        policy = {"hide": [str(base / "keys/a.env"), str(base / "later/a.env")], "ports": [9222]}
+        what, files, ports = offline.network_rules(policy, 4)
+        both = offline._READ_FILE | 1 << 13                     # without the second one no file could be moved to another folder
+        self.assertEqual(struct.unpack("=QQ", what), (both, 2))
+        self.assertEqual({rights for _, rights in files}, {both})
+        self.assertEqual(struct.unpack("=Q", offline.network_rules(policy, 1)[0]), (offline._READ_FILE,))      # unknown to the first one
+        self.assertEqual({path for path, _ in files if path.startswith(str(base))}, {str(base / "keys/b.conf"), str(base / "other")})
+        self.assertFalse({str(p) for p in (base, *base.parents)} & {path for path, _ in files})
+        self.assertEqual((len(ports), 9222 in ports, {1, 443, 9221, 9223, 65535} <= set(ports)), (65534, False, True))
+        scoped = offline.network_rules(policy, 6)                                   # a newer one also keeps signals in
+        self.assertEqual((struct.unpack("=QQQ", scoped[0]), scoped[2]), ((both, 2, 2), ports))
+        self.assertEqual(struct.unpack("=QQQ", offline.network_rules({**policy, "ports": []}, 7)[0]), (both, 0, 2))
+        for version, asked in ((3, policy), (5, {**policy, "ports": []})):          # an older kernel, and nothing to shut
+            what, more, ports = offline.network_rules(asked, version)
+            mine = [sorted(rule for rule in rules if rule[0].startswith(str(base))) for rules in (more, files)]     # others work in the folder above
+            self.assertEqual((struct.unpack("=Q", what), mine[0], ports), ((both,), mine[1], ()))
+
+    def test_only_a_whole_policy_counts(self):
+        self.assertEqual(offline.read_network_policy(json.dumps(self.POLICY)), self.POLICY)
+        for bad in ({}, [], {"hide": []}, {**self.POLICY, "x": 1}, {**self.POLICY, "hide": ["a"]}, {**self.POLICY, "hide": ["/"]}, {**self.POLICY, "hide": "/a"},
+                    {**self.POLICY, "ports": [0]}, {**self.POLICY, "ports": [65536]}, {**self.POLICY, "ports": [True]}, {**self.POLICY, "ports": ["1"]}):
+            with self.assertRaises(ValueError):
+                offline.read_network_policy(json.dumps(bad))
+
+    def test_it_becomes_the_command_or_runs_nothing(self):
+        folder = Path(tempfile.mkdtemp(prefix="ct"))
+        self.addCleanup(shutil.rmtree, folder, True)
+        report = folder / "report"
+        mark = offline.NETWORK + str(report)
+        argv = [mark, json.dumps(self.POLICY), "--", "/bin/bash", "-c", "x"]
+        order = []
+        with no_kernel(_enter=lambda *a: order.append("landlock"), _set_no_new_privs=lambda: order.append("no_new_privs"),
+                       _set_filter=lambda *a: order.append("filter"), verify_network=lambda *a: order.append("checked")) as execv:
+            execv.side_effect = lambda *a: order.append("command")
+            offline.main(argv)
+            execv.assert_called_once_with("/bin/bash", ["/bin/bash", "-c", "x"])
+        self.assertEqual(order, ["no_new_privs", "landlock", "filter", "checked", "command"])
+        self.assertFalse(report.exists())
+        with no_kernel(_landlock_version=lambda: 6, _reached=lambda pid: True, _set_filter=lambda *a: None) as execv:      # signals that still get out
+            self.assertEqual(offline.main(argv), offline.FAILED)
+            execv.assert_not_called()
+        report.unlink()
+
+        def broken(*_):
+            raise OSError("no")
+        for name in ("_enter", "_landlock_version", "_set_no_new_privs", "_set_filter", "verify_network", "_tasks"):
+            with no_kernel(**{"_set_filter": lambda *a: None, name: broken}) as execv:
+                self.assertEqual(offline.main(argv), offline.FAILED, name)
+                execv.assert_not_called()
+            report.unlink()                 # it was there
+        with no_kernel(_sees_parent=lambda: False) as execv:
+            self.assertEqual(offline.main(argv), offline.FAILED)
+            execv.assert_not_called()
+        for bad in ([mark], argv[:3], [mark, "{}", "--", "/bin/true"], [mark, argv[1], "x", "/bin/true"]):
+            with no_kernel() as execv:
+                self.assertEqual(offline.main(bad), offline.FAILED)
+                execv.assert_not_called()
+
+    def test_what_still_works_is_noticed(self):
+        """The check from inside: a socket, a pair, another process, a file or the browser that is still open stops it."""
+        file = Path(tempfile.mkdtemp(prefix="ct")) / "a.env"
+        self.addCleanup(shutil.rmtree, file.parent, True)
+        file.write_text("x")
+        policy = {"hide": ["/nowhere/a.env"], "ports": [9222]}
+        connected = []
+
+        class Shut:
+            """What the kernel answers when all is as it should be."""
+            answer = PermissionError(13, "no")
+
+            def __init__(self, family, kind=1, number=0):
+                if family == offline.socket.AF_UNIX:
+                    raise OSError(13, "no")
+                if number:
+                    raise OSError(93, "no")
+
+            def settimeout(self, _):
+                pass
+
+            def connect(self, where):
+                connected.append(where)
+                if self.answer:
+                    raise self.answer
+
+            def close(self):
+                pass
+
+        def check(made=Shut, pair=PermissionError(1, "no"), sees=False, privs=1, want=policy, version=4, usr1=False, reached=False):
+            with mock.patch.object(offline, "_prctl", return_value=privs), mock.patch.object(offline, "_sees_parent", return_value=sees), \
+                    mock.patch.object(offline.socket, "socket", made), mock.patch.object(offline.socket, "socketpair", side_effect=[pair]), \
+                    mock.patch.object(offline, "_sends_usr1", return_value=usr1), mock.patch.object(offline, "_reached", return_value=reached):
+                offline.verify_network(want, version, (4711,))
+        check()
+        self.assertEqual(connected, [("127.0.0.1", 9222)])
+        check(version=3)                                                # an older kernel cannot: nothing is claimed about it
+        self.assertEqual(len(connected), 1)
+        check(version=6, usr1=True)                                     # Landlock keeps it in, so it may be sent
+        self.assertTrue(offline._sends_usr1())                          # this process has no filter
+        for text, more in (("no_new_privs", {"privs": 0}), ("signals", {"usr1": True}), ("signals", {"reached": True}), ("still be reached", {"made": mock.Mock()}), ("pair", {"pair": (mock.Mock(), mock.Mock())}),
+                           ("still open", {"sees": True}), ("still be read", {"want": {**policy, "hide": [str(file)]}}),
+                           ("browser", {"made": type("Open", (Shut,), {"answer": None})}),
+                           ("browser", {"made": type("Refused", (Shut,), {"answer": ConnectionRefusedError(61, "nobody")})})):
+            with self.assertRaisesRegex(OSError, text):
+                check(**more)
+
+
 class Base(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp(prefix="ct"))
@@ -474,7 +675,117 @@ class CommandTests(Base):
         self.assertEqual((start, rest), ([sys.executable, "-I", "-S", str(code.OFFLINE)], ["--", "/bin/bash", "-lc", "X"]))
         self.assertEqual(policy["home"], str(self.code.home))
         self.assertEqual(set(policy["write"]), {str(self.code.home / "app"), str(self.code.home / ".cache/cybertron-code"), self.code._temp})
-        self.assertEqual(seen[-1][1], ["/bin/bash", "--noprofile", "--norc", "-c", "X"])
+        self.assertEqual(seen[-1][1][-5:], ["/bin/bash", "--noprofile", "--norc", "-c", "X"])
+
+    async def test_with_network_the_secrets_are_shut_off_too(self):
+        """Without the switch the command runs under the guard, with both files and the browser's port in its policy. Only a
+        clear yes of the server takes that away."""
+        self.cfg.run_env_file = self.base / "run" / "scout.env"
+        self.cfg.cdp_port = 9333
+        plain, seen = ["/bin/bash", "--noprofile", "--norc", "-c", "X"], []
+
+        async def shell_exec(self_, call_id, command, timeout, cwd):
+            seen.append(self_._argv("X"))
+            return code.ToolResult()
+        with mock.patch.object(code.CodeShell, "exec", shell_exec), mock.patch.object(code, "can_guard", return_value=True):
+            for sudo in (None, False, "true", 1, True):
+                await self.do("exec", command="true", network=True, sudo=sudo)
+        for argv in seen[:-1]:
+            self.assertEqual((argv[:4], argv[6:]), ([sys.executable, "-I", "-S", str(code.OFFLINE)], ["--", *plain]))
+            self.assertTrue(argv[4].startswith("%s%s/%s" % (offline.NETWORK, self.cfg.socket_path.parent, code.REPORT)))
+            self.assertEqual(offline.read_network_policy(argv[5]), {
+                "hide": sorted((os.path.realpath(self.cfg.env_file), os.path.realpath(self.cfg.run_env_file))), "ports": [9333]})
+        self.assertEqual(seen[-1], plain)
+
+    async def test_the_user_is_pointed_to_the_switch(self):
+        async def run(text, exit_code, refused=False, **more):
+            async def shell_exec(self_, call_id, command, timeout, cwd):
+                if refused:
+                    Path(self_.report).write_text("")
+                return code.ToolResult(text=text, meta={"exit_code": exit_code})
+            with mock.patch.object(code.CodeShell, "exec", shell_exec), mock.patch.object(code, "can_guard", return_value=True):
+                return await self.do("exec", command="x", network=True, **more)
+        for said in ("sudo: The \"no new privileges\" flag is set, which prevents sudo from running as root.", "a\npkexec must be setuid root", "su: Authentication failure"):
+            out = await run(said, 1)
+            self.assertTrue(out["text"].endswith(code.NO_SUDO) and out["meta"]["sudo_blocked"], said)
+            self.assertIn(code.SWITCH, out["text"])
+            self.assertNotIn(code.NO_SUDO, (await run(said, 0))["text"])
+            self.assertNotIn(code.NO_SUDO, (await run(said, 1, sudo=True))["text"])
+        self.assertNotIn(code.NO_SUDO, (await run("the word sudo: in a text", 1))["text"])
+        out = await run("Not started: the kernel is too old", offline.FAILED, refused=True)
+        self.assertEqual([n for n in os.listdir(self.cfg.socket_path.parent) if n.startswith(code.REPORT)], [])
+        self.assertEqual((out["ok"], out["meta"]["not_shut"], out["meta"]["ran"]), (False, True, False))
+        self.assertTrue(out["text"].endswith(code.NOT_SHUT) and code.SWITCH in out["text"])
+        out = await run("Not started: x", offline.FAILED)   # the command's own words: it has run, and cannot claim anything else
+        self.assertTrue(out["ok"] and "not_shut" not in out["meta"])
+
+    @unittest.skipUnless(LINUX, "needs a Linux kernel")
+    async def test_with_network_in_the_kernel(self):
+        """The real thing: both files, the tool daemon's own socket (which runs the chat's shell), the browser's port,
+        the memory of other processes, and sudo. And that the network is there."""
+        canary = "-".join(("canary", "of", "the", "tests"))
+        self.cfg.run_env_file = self.base / "run" / "scout.env"
+        self.cfg.run_env_file.parent.mkdir()
+        for file in (self.cfg.env_file, self.cfg.run_env_file):
+            file.write_text("THING_TOKEN=%s\n" % canary)
+        stop = asyncio.Event()
+        daemon = asyncio.create_task(serve(self.cfg, stop))
+        other = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
+        browser = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
+        chat = subprocess.Popen(["sleep", "60"], env={"THING_TOKEN": canary})
+        try:
+            while not self.cfg.socket_path.exists():
+                await asyncio.sleep(0.02)
+            self.cfg.cdp_port = browser.sockets[0].getsockname()[1]
+            (self.home / "app" / "try.py").write_text(
+                "import json, socket, sys\n"
+                "def attempt(name, what):\n"
+                "    try: print(name, 'OPEN', what())\n"
+                "    except OSError as e: print(name, 'shut')\n"
+                "def ask(path):\n"
+                "    s = socket.socket(socket.AF_UNIX); s.connect(path)\n"
+                "    body = json.dumps({'name': 'shell_exec', 'call_id': 'x', 'args': {'command': 'env'}})\n"
+                "    s.sendall(('POST /v1/tool HTTP/1.1\\r\\nHost: p\\r\\nContent-Type: application/json\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n' % len(body) + body).encode())\n"
+                "    return s.makefile().read()\n"
+                "run, disk, daemon, pid, browser, other, owner = sys.argv[1:]\n"
+                "attempt('run', lambda: open(run).read())\n"
+                "attempt('disk', lambda: open(disk).read())\n"
+                "attempt('daemon', lambda: ask(daemon))\n"
+                "attempt('memory', lambda: open('/proc/%s/environ' % pid).read())\n"
+                "import os, resource, signal\n"
+                "attempt('debugger', lambda: os.kill(int(pid), signal.SIGUSR1))\n"
+                "attempt('tooldaemon', lambda: os.kill(int(owner), 0))\n"
+                "attempt('limits', lambda: resource.prlimit(int(pid), resource.RLIMIT_CORE, (0, 0)))\n"
+                "attempt('browser', lambda: socket.create_connection(('127.0.0.1', int(browser)), 5))\n"
+                "os.makedirs('a', exist_ok=True); os.makedirs('b', exist_ok=True); open('a/x', 'w').close()\n"
+                "attempt('moving', lambda: os.replace('a/x', 'b/x'))\n"
+                "attempt('network', lambda: socket.create_connection(('127.0.0.1', int(other)), 5).close())\n")
+            command = "%s try.py '%s' '%s' '%s' %d %d %d %d; sleep 5 & kill $! && echo OWN; sudo -n true; echo END" % (
+                sys.executable, self.cfg.run_env_file, self.cfg.env_file, self.cfg.socket_path, chat.pid, self.cfg.cdp_port, other.sockets[0].getsockname()[1], os.getpid())
+            await self.know()
+            out = await self.do("exec", command=command, network=True)
+            self.assertIn("OWN", out["text"])                       # its own processes get signals
+            for name in ("run", "disk", "daemon", "memory", "debugger", "tooldaemon", "limits", *(["browser"] if offline._landlock_version() >= 4 else [])):
+                self.assertIn(name + " shut", out["text"])
+            self.assertIn("network OPEN", out["text"])
+            if offline._landlock_version() >= 2:
+                self.assertIn("moving OPEN", out["text"])
+            self.assertIn("END", out["text"])
+            self.assertNotIn(canary, json.dumps(out))
+            if shutil.which("sudo"):
+                self.assertIn("no new privileges", out["text"])
+            await self.know()
+            out = await self.do("exec", command=command, network=True, sudo=True)           # the switch is on: as before
+            for name in ("run", "disk", "daemon", "memory", "debugger", "tooldaemon", "browser"):
+                self.assertIn(name + " OPEN", out["text"])
+            self.assertNotIn("no new privileges", out["text"])
+        finally:
+            chat.kill()
+            chat.wait()
+            stop.set()
+            other.close()
+            browser.close()
+            await asyncio.wait_for(daemon, 20)
 
     async def test_what_a_command_may_touch(self):
         home = self.code.home

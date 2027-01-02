@@ -741,7 +741,7 @@ class StateTests(ApiCase):
             "id", "slug", "name", "role", "color", "provider_id", "model", "approval_mode", "allowed_tools",
             "allow_sudo", "allow_internet", "max_steps", "status", "status_detail", "desktop", "display", "control",
             "alerts", "paused", "last_message", "last_activity_at", "created_at", "position", "avatar_version",
-            "local_network", "paused_by", "own_paused", "team_hold", "team_run", "host_gpu_tools", "template"})
+            "local_network", "paused_by", "own_paused", "team_hold", "team_run", "host_gpu_tools", "code_sudo", "template"})
         audit = await self.call("GET", "/api/audit?limit=3")
         self.assertEqual(len(audit["entries"]), 3)
         self.assertEqual(set(audit["entries"][0]), {"id", "at", "actor", "action", "detail"})

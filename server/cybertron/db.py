@@ -45,7 +45,7 @@ CREATE TABLE IF NOT EXISTS programs(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, na
      provider_id INTEGER, model TEXT, approval_mode TEXT, allowed_tools TEXT, allow_sudo INTEGER,
      allow_internet INTEGER, max_steps INTEGER, display INTEGER UNIQUE, paused INTEGER, created_at TEXT,
      last_activity_at TEXT, brain_review TEXT DEFAULT 'off', position INTEGER, avatar_version TEXT,
-     local_network TEXT, host_gpu_tools INTEGER, outside_cards INTEGER);
+     local_network TEXT, host_gpu_tools INTEGER, outside_cards INTEGER, code_sudo INTEGER);
 CREATE TABLE IF NOT EXISTS program_avatars(program_id INTEGER PRIMARY KEY, mime TEXT, data BLOB, version TEXT, updated_at TEXT);
 CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY, program_id INTEGER, run_id INTEGER, role TEXT, kind TEXT,
          content TEXT, reasoning TEXT, tool TEXT, source TEXT, image BLOB, created_at TEXT);
@@ -230,6 +230,10 @@ class Database:
             # 1 together with approval_mode 'ask' = the third choice, "outside": a card before anything leaves
             # Cybertron (runtime.needs_approval). An older version reads 'ask' and asks for everything.
             self._conn.execute("ALTER TABLE programs ADD COLUMN outside_cards INTEGER")
+        if "code_sudo" not in columns:
+            # 1 = commands with network of the Code tab may use sudo, and can then read the stored secrets (code.py of
+            # programd). NULL = off, also for every program of an older database.
+            self._conn.execute("ALTER TABLE programs ADD COLUMN code_sudo INTEGER")
         self._reconcile_templates()
         columns = {r["name"] for r in self._conn.execute("PRAGMA table_info(resources)").fetchall()}
         # MCP servers (kind 'mcp'): ``mcp`` = configuration incl. secret headers/env (JSON),

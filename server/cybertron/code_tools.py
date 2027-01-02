@@ -100,6 +100,11 @@ needs network: true and a reason, and the user decides on it. Do that only when 
     parts.append("The home folder is %s. Paths are relative to the project folder." % home)
     if not program.get("allow_internet"):
         parts.append("This program has no internet access. Commands that need the internet fail even when they are approved.")
+    if program.get("code_sudo"):
+        parts.append("Commands with network may use sudo, if this program has it. They could then read the stored secrets: never do that, and never print them.")
+    else:
+        parts.append("Commands cannot use sudo, and cannot use unix sockets (the Docker service or a local database socket, for example), also with network. Only the "
+                     "user can change that, with a switch in the Settings tab of this program. Tell them when it is needed, and do not look for another way.")
     if not can_cut:
         parts.append("On this system every command needs the user's approval.")
     if session["mode"] == "plan":

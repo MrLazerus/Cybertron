@@ -52,6 +52,15 @@ FILE_RULE_REASON = "One of your rules is about files, and this command names suc
 UNCLEAR_REASON = "You have rules about commands, and it cannot be told for certain what this one runs."
 UNSEEN_REASON = "The name of this file has characters in it that cannot be seen, so it may not be the file it looks like."
 PLAN_REASON = "The session is in plan mode, and a command can change files."
+# The name of the switch: also in code.py of programd and in web/js/code-switch.js.
+SUDO_SWITCH = "Sudo in Code tab commands with network"
+SUDO_OFF = ("Not run: sudo is blocked for Code tab commands. The user can allow it in the Settings tab of this program, under Code tab, with the "
+            "switch \"%s\". Such commands can then read the file with the stored secrets." % SUDO_SWITCH)
+SUDO_NOTICE = ("Sudo is blocked in commands with network. If you want to allow it, open this program's Settings tab and turn on \"%s\" under Code "
+               "tab. Commands with network can then also read the file with the stored secrets." % SUDO_SWITCH)
+GUARD_NOTICE = ("A command with network was not run, because the stored secrets could not be kept from it on this system. You can run such "
+                "commands all the same: open this program's Settings tab and turn on \"%s\" under Code tab. They can then read the file "
+                "with the stored secrets." % SUDO_SWITCH)
 
 # First word of a command -> what it does. For those with sub-commands: only the listed ones.
 _ALWAYS = {
@@ -273,6 +282,12 @@ def outside_reason(command: str, reading: Reading | None = None, depth: int = 0)
         if reason:
             return reason
     return ""
+
+
+def uses_admin(command: str) -> bool:
+    """Does it certainly call sudo or one of its kind? So that the user is told before a card, and not after a failure. Nothing
+    rests on this: what it misses is blocked by the system (offline.py of programd)."""
+    return any(form[0].text in ("sudo", "su", "doas", "pkexec") for group in read(command).groups for form in group.forms)
 
 
 # -- rules ----------------------------------------------------------------------------------------

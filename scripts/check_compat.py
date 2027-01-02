@@ -342,7 +342,7 @@ def change(port: int) -> None:
         {"program_ids": pair["program_ids"], "fingerprint": pair["fingerprint"]} for pair in made["waiting"]]})
     call(port, "PUT", "/api/teams/settings", {"revision": made["revision"], "limits": {"hops": 5}})
     # Use GPU: a program that may ask for it, and GPU hours for the unit.
-    call(port, "PUT", "/api/programs/%d" % third, {"host_gpu_tools": True})
+    call(port, "PUT", "/api/programs/%d" % third, {"host_gpu_tools": True, "code_sudo": True})
     call(port, "PUT", "/api/gpu/units/%d" % made["created"]["unit_ids"][0], {"hours": 2.5})
     change_admin(port, first, provider)
     tidy(port)
@@ -358,6 +358,8 @@ def change_admin(port: int, program: int, provider: int) -> None:
     call(port, "POST", at + "triggers", {"kind": "schedule", "name": "Morning", "task": "Look around.", "program_id": program,
                                          "config": {"schedule": "0 5 * * *"}})
     call(port, "PUT", at + "triggers/1", {"enabled": True})
+    call(port, "POST", at + "triggers", {"kind": "push", "name": "Code", "task": "Look at it.", "program_id": program, "secret": MODEL_KEY,
+                                         "config": {"url": "https://git.example.test/a.git"}})
     call(port, "POST", at + "scorecards/tasks", {"name": "Own", "kind": "writing", "task": "Say hello", "answer": "hello"})
     call(port, "POST", at + "scorecards/run", {"provider_id": provider, "model": "mock-1", "rounds": 1})
     call(port, "POST", at + "scorecards/stop", {})

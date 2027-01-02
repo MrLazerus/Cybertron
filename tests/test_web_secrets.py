@@ -39,7 +39,8 @@ check('leftovers', /older values/.test(s.secretsSummary(norm({ state: 'ready', s
 check('reenter', model.reenter(stored()).length === 0 && model.reenter(Object.assign(stored(), { keep: false })).length === 1
   && model.reenter(Object.assign(stored(), { location: 'https://other.example/' })).length === 1);
 check('place', s.secretPlace({ kind: 'provider', id: 1, name: 'P', fields: ['API key'] }) === 'Provider P: API key'
-  && s.secretPlace({ kind: 'resource', id: 4 }) === 'Resource 4');
+  && s.secretPlace({ kind: 'resource', id: 4 }) === 'Resource 4' && s.secretPlace({ kind: 'trigger', id: 2, name: 'Bills', fields: ['password or key'] }) === 'Trigger Bills: password or key'
+  && s.secretPlace({ kind: 'syslog', id: 0, name: '', fields: ['private key'] }) === 'Log collector: private key');
 check('origin', s.webOrigin(' https://Shop.example/v1 ') === 'https://shop.example' && s.webOrigin('http://a:8080/') === 'http://a:8080'
   && ['', 'db:5432', 'ssh://a', 'https://u:p@a/', 'nonsense', null].every((x) => s.webOrigin(x) === ''));
 check('info', ['does', 'changes', 'undo'].every((key) => s.KEEP_INFO[key].length > 20));

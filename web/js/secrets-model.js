@@ -40,11 +40,14 @@ export function secretsSummary(secrets) {
   return { kind: 'warn', title: 'Unknown', text: 'The server did not say how the secrets are stored.' };
 }
 
+const KINDS = new Map([['provider', 'Provider'], ['trigger', 'Trigger'], ['syslog', 'Log collector'], ['worker', 'This computer as a machine of another Cybertron']]);
+
 /** "Provider DeepSeek: API key" */
 export function secretPlace(one) {
-  const kind = one.kind === 'provider' ? 'Provider' : 'Resource';
+  const kind = KINDS.get(one.kind) || 'Resource';
   const fields = Array.isArray(one.fields) ? one.fields.map(String).join(', ') : '';
-  return `${kind} ${one.name || one.id || ''}${fields ? `: ${fields}` : ''}`;
+  const name = String(one.name || one.id || '');
+  return `${kind}${name ? ` ${name}` : ''}${fields ? `: ${fields}` : ''}`;
 }
 
 // --- a resource whose secrets the program does not get --------------------------------------------

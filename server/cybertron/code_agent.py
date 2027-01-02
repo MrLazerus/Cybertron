@@ -116,6 +116,7 @@ class _Run:
         self.instructions = ""
         self.accepting = True                   # False once it has looked for messages for the last time, or has to stop
         self.full = False                       # the last answer was cut off because the context window was full
+        self.told: set[str] = set()             # notices that are said once in a run
 
 
 class _Stream:
@@ -881,6 +882,10 @@ class CodeService:
         rule = await self._by_rules(run, name, args, path)
         if rule.action == BLOCK:
             return refuse(rule.text, "denied")
+        if name == code_rules.COMMAND and verdict.outside and not program.get("code_sudo") and code_rules.uses_admin(args["command"]):
+            refuse(code_rules.SUDO_OFF, "denied")
+            self._tell_once(run, code_rules.SUDO_NOTICE)
+            return code_rules.SUDO_OFF
         if rule.action == ASK:
             tool["rule"] = {"text": rule.text}
 
@@ -969,7 +974,15 @@ class CodeService:
         if isinstance(code, int) and not isinstance(code, bool):
             tool["exit_code"] = code
         self._show_tool(mid, tool)
+        for key, notice in (("sudo_blocked", code_rules.SUDO_NOTICE), ("not_shut", code_rules.GUARD_NOTICE)):
+            if result["meta"].get(key) is True:
+                self._tell_once(run, notice)
         return _well_formed(result["text"])
+
+    def _tell_once(self, run: _Run, text: str) -> None:
+        if text not in run.told:
+            run.told.add(text)
+            self._say(run.session_id, "system", "notice", text)
 
     async def _by_rules(self, run: _Run, name: str, args: dict, path: str = "", again: bool = False) -> AdminVerdict:
         """What the admin rules say about a call. They refuse it when they cannot be checked."""
@@ -1118,7 +1131,9 @@ class CodeService:
             send["expected"] = path             # what was judged, and shown on the card, is what is touched
         else:
             seconds = max(1, min(args.get("timeout_s") or code_tools.TIMEOUT_DEFAULT, code_tools.TIMEOUT_MAX))
-            send.update(timeout_s=seconds, network=verdict.outside, wide=verdict.wide)
+            # The switch as it is now, which can be later than the card. Never what the model has put into ``args``.
+            send.update(timeout_s=seconds, network=verdict.outside, wide=verdict.wide,
+                        sudo=verdict.outside and bool(self._program(run.program_id).get("code_sudo")))
             timeout = seconds + 150.0           # it looks through the home folder before and after
             state = code_store.watch(self.db, program["id"])
             if verdict.outside:

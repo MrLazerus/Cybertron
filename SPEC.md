@@ -289,7 +289,7 @@ sign-in, so the UI opens straight into the grid, on first run and ever after.
  "approval_mode":"auto|ask|outside",              // ask = confirm write/screen tools; outside = what can leave Cybertron (Deviations "Team templates")
  "template":{"id":"sales","role":"sales-lead","variant":"large|small","team_id":2,"lead":true}|null,   // made from a team template
  "allowed_tools":["shell_exec"],                  // "always allow" list used in ask mode
- "allow_sudo":false,"allow_internet":true,"max_steps":80,
+ "allow_sudo":false,"code_sudo":false,"allow_internet":true,"max_steps":80,
  "local_network":["192.168.1.20:631"],            // home/office addresses it may reach (Deviations "Local network")
  "status":"offline|starting|idle|working|waiting_user|waiting_approval|paused|error",
  "status_detail":"",                              // e.g. current tool, or error text
@@ -501,7 +501,7 @@ GET/POST /api/programs                  POST body: {"name","role","color","provi
 PUT  /api/programs/order {"order":[id,..]}  → {"programs":[Program] in the new order}; order = every program id exactly once, saved
                                           atomically as positions 1..n. 400 = not a list of ids / an id twice,
                                           409 = not the current set of programs (one was added or removed meanwhile).
-GET/PUT/DELETE /api/programs/{id}       PUT accepts any of the editable Program fields (incl. allow_sudo, allow_internet, local_network → gridctl; host_gpu_tools, §14)
+GET/PUT/DELETE /api/programs/{id}       PUT accepts any of the editable Program fields (incl. allow_sudo, allow_internet, local_network → gridctl; host_gpu_tools, §14; code_sudo, "Code tab" (5))
 GET/PUT/DELETE /api/programs/{id}/avatar   the program's picture, shown instead of the initials (never given to the model).
                                         PUT: raw body, PNG/JPEG/WebP by content (not GIF/SVG), ≤ 200 KB, ≤ 512×512 px
                                           → {"ok":true,"program":Program}; 400 = not acceptable, 413 = too large.
@@ -562,7 +562,8 @@ POST /api/programs/{id}/resources/{rid}/mcp/accept      accept the changed defin
 POST /api/resources/shared/{rid}/mcp/accept             same for a shared one (a command server: each instance whose pending definition is the one shown)
                                         → {"ok":true,"accepted":[name],"resource":Resource}
 
-GET  /api/secrets                       → {"state":"ready|plain|locked","store","message","unreadable":[{"kind":"provider|resource","id","name","fields":[..]}],"lost":[same]}
+GET  /api/secrets                       → {"state":"ready|plain|locked","store","message","unreadable":[{"kind":"provider|resource|trigger|syslog|worker","id","name","fields":[..]}],"lost":[same]}
+                                        syslog = the log collector, worker = this computer as a machine of another Cybertron: "id" 0, "name" ""
 POST /api/secrets/reset                 {"confirm":true}: remove what cannot be read, so that it can be entered again → same
 POST /api/secrets/seen                  {}: the user has read "lost" → same
                                         what would store a secret without a key: 503 {"error","code":"secrets_locked"}
@@ -796,6 +797,7 @@ providers(id INTEGER PRIMARY KEY, name TEXT, base_url TEXT, api_key TEXT, model 
 programs(id INTEGER PRIMARY KEY, slug TEXT UNIQUE, name TEXT, role TEXT, color TEXT, provider_id INTEGER,
      model TEXT, approval_mode TEXT, allowed_tools TEXT, allow_sudo INTEGER, allow_internet INTEGER, local_network TEXT,
      max_steps INTEGER, display INTEGER UNIQUE, paused INTEGER, created_at TEXT, last_activity_at TEXT,
+     code_sudo INTEGER,                                     -- may commands with network in the Code tab use sudo ("Code tab" (5)); NULL = no
      host_gpu_tools INTEGER,                                -- may it ask for work on the computer's GPU (§14); NULL = no
      brain_review TEXT DEFAULT 'off',                       -- first-start brain review: off | pending | done
      position INTEGER,                                      -- place in the program list, ascending (ties: id)
@@ -1859,7 +1861,7 @@ What arrived stays in the conversation of the program after such a run. A later 
 
 **Limits.** A program can put files into the folder that it watches and so start itself again; only the limits stop that. The sender of an email can be faked. Who knows the address of a form can use it. Signatures of web hooks are not checked.
 
-Tables: `admin_triggers`, `admin_trigger_runs` (the contents of an event are deleted when its run starts or it is dropped; rows go after 30 days). Mail passwords and repository keys are never returned, and hidden in the recorder. They are not encrypted yet (section 15). Changing the mail server or the account needs the password again.
+Tables: `admin_triggers`, `admin_trigger_runs` (the contents of an event are deleted when its run starts or it is dropped; rows go after 30 days). Mail passwords and repository keys are never returned, and hidden in the recorder. They are encrypted in the database (section 15); while they are locked, the trigger waits: nothing is sent, and it counts as no failure. Changing the mail server or the account needs the password again.
 
 Routes: GET, POST `/api/admin/triggers` (`name, kind, program_id | unit_id, task, config, secret, per_hour, per_day`); PUT, DELETE `/api/admin/triggers/{id}` (`enabled` too); POST `/api/admin/triggers/{id}/test` (looks at the source, starts nothing); POST `/api/admin/triggers/{id}/address` (form: a new address, shown once); GET `/api/admin/triggers/{id}/runs`. At most 50 triggers. SSE `admin.triggers`.
 
@@ -2149,11 +2151,12 @@ around it, and wherever no launcher has been heard, the state is `unavailable` w
 ## 15. Stored secrets
 
 **What is a secret.** `providers.api_key`, the values of `providers.headers`, the values of `resources.env`, and the values of
-`headers` and `env` in `resources.mcp`. Names are not secret. Something typed into a URL, a location, notes, `mcp.args` or
+`headers` and `env` in `resources.mcp`. Of the admin features (section 13): `admin_triggers.secret` of a mail or push trigger (that of a web form is a hash, by which it is looked up, and
+stays one), and in `settings` the field `key` of `admin_syslog` (the private key for the log collector) and the field `token` of `admin_worker` (the token of this computer as a worker). Names are not secret. Something typed into a URL, a location, notes, `mcp.args` or
 `extra_body` is not treated as a secret.
 
 **At rest** (`secretbox.py`, `vault.py`). Each value is a token `cybsec1:<key id>:<base64url(nonce + ciphertext + tag)>` in the
-column it always had: ChaCha20-Poly1305 (RFC 8439), with its purpose (`provider.api_key`, `resource.env:NAS_PASSWORD`, ...) as
+column it always had: ChaCha20-Poly1305 (RFC 8439), with its purpose (`provider.api_key`, `resource.env:NAS_PASSWORD`, `trigger.secret`, `syslog.key`, `worker.token`, ...) as
 associated data, so that a token cannot be moved to another field. The cipher is written in Python, because nothing may be installed
 with pip and the standard library has none. It is checked against the vectors of the RFC; it does not run in constant time.
 
@@ -2193,7 +2196,7 @@ again without an effect. Afterwards the database is compacted and its WAL emptie
 hour. When the disk is too full for that or the file is larger than 1 GiB, it is tried again every hour, and `compacted` in `GET /api/secrets` stays
 false: unused parts of the file can then still hold older values. The same goes for a copy. All of this also waits while an upgrade waits, and while the storage
 management (§4.6) works on the database or has a large write-ahead file left to copy back; its `full` counts as compacting too; while it copies the whole database, nothing is encrypted either. `min_from` stays: an older version reads the tokens as if they were keys, so it starts and works, but
-API keys have to be entered again. The rollback of an upgrade does not need that, because it restores the database of that version.
+API keys have to be entered again. The same goes for the secrets of the admin features in a version that encrypts only the others. The rollback of an upgrade does not need that, because it restores the database of that version.
 
 **Copies.** A database that is copied has tokens in it. The copy that the updater makes before an upgrade (§12) is never changed while the
 upgrade can still need it. In the first upgrade from a version without encryption it therefore holds the secrets as they were until the
@@ -2234,6 +2237,7 @@ token). Such parts are called after what they are: `NAME_password`, `NAME_user`,
 paths; addresses, except for the secrets in them or when the name of the variable says that it is a secret; variables that are called like a user, host,
 region or id (`*_USER`, `*_HOST`, `*_ID`); and a single word under a name that does not sound like a secret (`NAS=correcthorse` is not replaced,
 `NAS_PASSWORD=correcthorse` is). Secrets that the program does not have, or may use but not see, are replaced in its texts from 16 characters on, those of others
+and of the admin features (the trigger passwords and keys, the key for the log collector, the token of this computer as a machine of another Cybertron)
 without the name: otherwise it could print a list of guesses and see which one disappears. What was stored earlier is gone through once,
 and again after a new secret. When the model writes the marker in `file_write`, `file_edit`, `browser_type` or `desktop_type`, the program's own value, or that part of it, is put
 in. What cannot be put back is refused, before anybody is asked: `[secret NAME hidden, encoded]`, `[secret hidden]`, a name that stands for more than one value,
@@ -2250,8 +2254,9 @@ locked, both are refused, because nobody could tell.
 call in which a value was taken out. A program's job for another computer is refused when its text contains a secret that the program can use, or
 while one of those is locked; files that go along are not looked at. What a job says stays as it is until
 the job ends, and is cleaned then. What was stored while secrets were locked is gone through once they can be read. While the key of a provider is locked, triggers, jobs for this computer, reviews and tests that need it wait.
-**Not encrypted** are the secrets that the admin features keep themselves: the password or key of a trigger, the private key for the log
-collector, the token of this computer as a worker (all in the database), and the key of the encrypted listener (a file with mode 0600).
+Their own secrets are encrypted like the others. While they are locked nothing is sent with them: a trigger and the connection to another Cybertron say why they wait, events
+for the log collector stay in the queue, and all three go on by themselves once the key is there. The other settings can be changed meanwhile. After starting over, the password, the key or the pairing has to be
+entered again. **Not encrypted** is the key of the encrypted listener, a file with mode 0600 outside the database.
 
 This is a net, not a wall: a program that has a value can change it into something that is not recognised. Not covered are files that the program writes,
 brain files, pictures, and values that were replaced or removed before the text was written.
@@ -2407,6 +2412,15 @@ server; whoever is root in the VM; any process of the user on the Mac or PC, whi
   start, and `offline.py` removes it as the last thing when nothing is left. While a marker is there, an `offline.py` has not been reaped, or one of the same user is found in `/proc` (by its option
   `--cybertron-offline=`, wherever it is installed, and the real UID in `status`), no command gets the network, also after a new start of programd. If it cannot do its work it ends itself with SIGKILL, the marker stays, and
   programd refuses every command with network until the program is stopped and started again (`gridctl` removes the markers once no process of the program is left). The folder is made by `gridctl`, not by a `RuntimeDirectory=`, so it outlives a restart of programd; a command that could write to it is refused. No cgroup per command: programd's unit has no delegated one.
+  **A command with network is kept from the secrets of the resources too** (`offline.py --cybertron-network`, which becomes the command). Landlock hides both environment files and the
+  memory and environment of processes it has not started, such as the chat's shell. Seccomp allows TCP, UDP and netlink sockets only: through a unix socket it could ask programd to run something in the
+  chat's shell, which has the secrets, or type into a terminal through the X server. It cannot connect to the browser's debugging port, through which the browser would open any file.
+  It cannot send signals to processes that it has not started (SIGUSR1 opens the debugger of a Node process, which hands out its variables): Landlock ABI 6 sees to that; on an older kernel the filter refuses SIGUSR1 altogether and every
+  signal to programd. It cannot change the limits of others, and neither programd nor what it starts leaves its memory on the disk after a crash (`RLIMIT_CORE` 1). `no_new_privs` blocks sudo, which would undo all of it.
+  This is checked before the command starts, and if it cannot be set up the command does not run. The rest of the home folder is as open as before. The switch **Sudo in Code tab commands with network**
+  (`programs.code_sudo`, per program, off at first, in Settings under Code tab; audit `program.code_sudo`) takes all of this away for the program's commands with network: they can then use sudo, if the program has it, and read the
+  file. Off: a command that plainly calls sudo is refused without a card, others fail, and both times the agent and the user are told of the switch. The setting of the moment in which the server hands the command over counts; one that waits for its start then keeps it. The chat's shell does not change.
+  An older version ignores the column; a rollback restores the database.
   **With network** it is `bash --noprofile --norc` with the system's `PATH` and without the variables that make programs load something; git gets
   `core.hooksPath=/dev/null`, no fsmonitor, no `ext::`, and everything in a repository's own settings that starts a command (alias, filter, sshCommand,
   credential.helper, editor, pager, ..), also in included files, is taken back to the user's global value (`gpg.ssh.program` to `ssh-keygen`, `gpg.x509.program` to `gpgsm`; `lfs.extension.*`, `imap.tunnel` and `sendemail.headerCmd` to `false`). Settings that git cannot read, and `.git` or `commondir` files that are not clear or over 8 KB, mean no network. `gc.recentObjectsHook` cannot be taken back: with it nothing runs with network. **No shell of the Code tab has the secrets of resources** in its environment; where one turns up in
@@ -2420,8 +2434,10 @@ server; whoever is root in the VM; any process of the user on the Mac or PC, whi
   `code_settings.watch` has the start of programd the list is from, and whether an answer is missing. If programd started anew while a command was running, the next card says so (`lost`) and lists the addresses of all repositories. Changes are a notice at once and are listed on the next card for the network. Op `later` names them with `later_versions`, and the server sends back `known: [[path, version]]` after
   the approval: a file that has changed again since then is not known. Commands run one after the other under one lock in programd. For one with network it waits until nothing is left of those without, looks once more, and answers `changed: true`
   instead of running it when there is anything new, or when `watch` in the request is missing or another start of programd. The server sends the one that looked after the approval. After `changed` there is always a new card, in the same message, five at most.
-  (6) **What this does not do**: a command with network is not in the sandbox, so it can open the resources' environment file like every other program of this user
-  (a resource whose secrets only the server uses is not in it). An approved command with network runs what the project has (`package.json` scripts, a Makefile, a script file), and the agent may have
+  (6) **What this does not do**: on a kernel before 6.7 (Landlock ABI below 4; many WSL installations have 6.6) the browser's debugging port cannot be closed to a command with network, and through it the browser
+  could be made to open the environment file. A command with network can write to start files of the user that the chat's shell runs later; the user gets the notice about files that run later. What was started while the switch was on keeps
+  running after it is off, until the desktop is restarted, and a programd from before an upgrade knows nothing of the guard until it is restarted. What another process of the program offers on a TCP port by itself, such as a debugger that was switched on for it, can be reached. When a file in `/etc` or `/run` is replaced while such a command runs, the command cannot read the new one. With Landlock ABI 1 (Linux 5.13 to 5.18) it cannot move files between folders, only copy them. Tools that need a unix socket (ssh-agent, a local database, Docker) do not work in a command with network.
+  A resource whose secrets only the server uses is never in the file. An approved command with network runs what the project has (`package.json` scripts, a Makefile, a script file), and the agent may have
   written it. A program can open files without naming them, so a rule about files does not stop `make test`. Links are not followed when paths in a command are judged;
   the sandbox does follow them. Only well-known commands that read whole folders are recognised. Secrets shorter than 8 characters (16 when only the server uses them), or in a form that section 15 does not list, are not
   taken out. While the secrets are locked, nobody knows their values, and a file that has one is shown as it is, as in the chat. With the home folder as project every command is a card, and a command cannot read new files at the top of it that it has just made. A restart of

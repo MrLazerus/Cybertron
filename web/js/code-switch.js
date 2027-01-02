@@ -1,9 +1,12 @@
-// "Heavy coding" in a program's Settings tab: the switch of the Code tab's agent (SPEC "Deviations", Code tab).
+// The Code tab's card in a program's Settings tab: "Heavy coding", and sudo for commands with network (SPEC "Deviations", Code tab).
 
-import { api, errorText } from './api.js';
+import { api, errorText, unwrap } from './api.js';
 import { button, h } from './dom.js';
+import { featureToggle } from './feature-toggle.js';
 import { nextId } from './forms.js';
 import { confirmDialog, toast, toastError } from './modal.js';
+import { getProgram } from './store.js';
+import { SWITCH_INFO } from './switch-texts.js';
 
 const ABOUT = [
   'Heavy coding turns on the coding agent in the Code tab. You give it a coding task, and it works on its own for a long time: it reads and changes files, and runs builds and tests.',
@@ -26,6 +29,47 @@ export function infoTip(about, paragraphs) {
   });
   set(false);
   return { btn, text };
+}
+
+/** Sudo for the commands with network. Its name is also in code_rules.py of the server and in code.py of programd. */
+function sudoSwitch(programId, subs, nameOf) {
+  const note = h('p', { class: 'hint', hidden: true, text: 'Sudo is off for this program, so this has no effect on sudo yet. You can turn Sudo on in the Resources tab.' });
+  let busy = false; // what the server says while it is being asked can be from before
+  const toggle = featureToggle({
+    title: 'Sudo in Code tab commands with network',
+    hint: 'Off: sudo is blocked, and the file with the stored secrets is kept from these commands. On: they can read it.',
+    info: SWITCH_INFO.codeSudo,
+    warn: true,
+    ask: () => confirmDialog({
+      title: 'Allow sudo in commands with network?',
+      message: `Commands with network in ${nameOf()}’s Code tab can then use sudo. This also means that they can read the file with the stored secrets of this program.`,
+      detail: 'You still approve each of these commands first. You can turn this off here at any time.',
+      confirmLabel: 'Turn on',
+      danger: true,
+    }),
+    apply: async (on) => {
+      busy = true;
+      try {
+        return Boolean(unwrap(await api.put(`/api/programs/${programId}`, { code_sudo: on }), 'program')?.code_sudo);
+      } catch (err) {
+        busy = false;
+        follow(getProgram(programId)); // only the answer may have been lost
+        throw err;
+      } finally {
+        busy = false;
+      }
+    },
+  });
+  function follow(program) {
+    if (!program) return;
+    if (!busy) toggle.set(program.code_sudo);
+    note.hidden = !program.code_sudo || Boolean(program.allow_sudo);
+  }
+  subs.on('program', (program) => {
+    if (program.id === programId) follow(program);
+  });
+  follow(getProgram(programId));
+  return [toggle.node, note];
 }
 
 /** The card. subs: the scope of the view. */
@@ -88,5 +132,5 @@ export function heavyCodingCard(programId, subs, nameOf) {
       h('label', { class: 'toggle-row' }, h('span', { class: 'switch' }, input, h('span', { class: 'switch-track' })),
         h('span', { class: 'toggle-text' }, h('span', { class: 'toggle-title', text: 'Heavy coding' }), state)),
       tip.btn),
-    tip.text, role, h('div', null, again));
+    tip.text, role, h('div', null, again), sudoSwitch(programId, subs, nameOf));
 }

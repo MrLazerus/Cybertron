@@ -110,6 +110,7 @@ def program_static(row: dict) -> dict:
         "allow_internet": bool(row.get("allow_internet")),
         "local_network": local_network(row),
         "host_gpu_tools": bool(row.get("host_gpu_tools")),
+        "code_sudo": bool(row.get("code_sudo")),
         "max_steps": int(row.get("max_steps") or 80),
         "display": row.get("display"),
         "position": row.get("position"),

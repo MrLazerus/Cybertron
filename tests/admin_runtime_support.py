@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import shutil
 import tempfile
 import unittest
@@ -10,10 +11,34 @@ from pathlib import Path
 import test_runtime_support as S
 from aiohttp.test_utils import TestClient, TestServer
 
+from cybertron import vault
 from cybertron.app import create_app
 
 H = {"X-Cybertron": "1"}
 tool_call, wait_until = S.tool_call, S.wait_until
+
+
+@contextlib.contextmanager
+def locked(ctx):
+    """The key of the stored secrets is away, as after a start without the keystore, and then it is back."""
+    box = ctx.db.vault
+    keys, box.keys = box.keys, vault.KeyFolder(ctx.data_dir / "no-keys")
+    box._set("locked", vault.NO_KEY)
+    box.unlock()
+    assert box.state == "locked"
+    ctx.secrets.changed()
+    try:
+        yield
+    finally:
+        box.keys = keys
+        box.unlock()
+        assert box.state == "ready"
+        ctx.secrets.changed()
+
+
+def on_disk(ctx) -> bytes:
+    """The database as it is in its files, also what is only in the log of SQLite yet."""
+    return b"".join(path.read_bytes() for path in Path(ctx.db.path).parent.glob("grid.db*"))
 
 
 class RuntimeCase(unittest.IsolatedAsyncioTestCase):

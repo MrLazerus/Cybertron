@@ -7,14 +7,16 @@ import json
 import ssl
 import unittest
 from datetime import timedelta
+from unittest import mock
 
 import aiohttp
 from admin_link_support import open_link
-from admin_runtime_support import RuntimeCase, tool_call, wait_until
+from admin_runtime_support import RuntimeCase, locked, on_disk, tool_call, wait_until
 from admin_tls_support import OPENSSL, Authority
 from aiohttp import web
 from aiohttp.test_utils import TestServer
 
+from cybertron import secretbox
 from cybertron.admin import trigger_sources as sources
 
 URL = "/api/admin/triggers"
@@ -210,6 +212,80 @@ class RouteTests(TriggerCase):
         await self.call("PUT", URL + "/1", {"config": {**config, "host": "other.example.com"}}, expect=400)
         await self.call("PUT", URL + "/1", {"config": {**config, "sender": "ann"}})
         self.assertEqual(self.row()["secret"], word)
+
+    def stored(self, number=1):
+        return self.ctx.db.raw("SELECT secret FROM admin_triggers WHERE id=?", (number,))[0]["secret"]
+
+    async def test_the_password_is_stored_encrypted(self):
+        config, word = {"host": "mail.example.com", "user": "me"}, "pass" + "word-" + "5" * 8
+        await self.add("email", config, on=False, secret=word)
+        token = self.stored()
+        self.assertTrue(secretbox.is_token(token))
+        await self.call("PUT", URL + "/1", {"name": "Other"})
+        self.assertEqual(self.stored(), token, "nothing new was stored")
+        await self.add("push", {"url": "https://git.example.com/a.git"}, on=False, secret=word)
+        self.assertTrue(secretbox.is_token(self.stored(2)))
+        await self.add("push", {"url": "https://git.example.com/a.git"}, on=False)
+        self.assertEqual(self.stored(3), "")
+        await self.add("form", on=False)
+        self.assertRegex(self.stored(4), r"\A[0-9a-f]{64}\Z")
+        await self.call("PUT", URL + "/1", {"secret": token}, expect=400)
+        self.assertNotIn(word.encode(), on_disk(self.ctx))
+
+    async def test_without_the_key_nothing_is_sent_and_nothing_is_switched_off(self):
+        config, seen = {"host": "mail.example.com", "user": "me"}, []
+
+        async def look(config, secret, state, *more):
+            seen.append(secret)
+            return {"uid": 1}, []
+        with mock.patch.object(sources, "look_mail", look):
+            await self.add("email", config, on=False, secret="right" * 3)
+            self.ctx.db.x("UPDATE admin_triggers SET enabled=1")
+            with locked(self.ctx):
+                for _ in range(12):
+                    await self.look()
+                self.assertEqual((seen, self.row()["enabled"], self.row()["failures"]), ([], 1, 0))
+                self.assertIn("locked", self.row()["problem"])
+                self.assertNotIn("cybsec1", json.dumps(await self.call("GET", URL)))
+                self.assertEqual(self.triggers.secrets(), [])
+                self.assertFalse((await self.call("POST", URL + "/1/test", {}))["ok"])
+                await self.call("PUT", URL + "/1", {"name": "Other"})       # the rest can be changed
+                await self.call("PUT", URL + "/1", {"secret": "another one"}, expect=503)
+            await self.look()
+            self.assertEqual((seen[-1], self.row()["problem"], self.row()["name"]), ("right" * 3, "", "Other"))
+
+    async def test_a_password_that_was_given_up_is_asked_for(self):
+        await self.add("email", {"host": "mail.example.com", "user": "me"}, on=False, secret="right" * 3)
+        self.ctx.db.x("UPDATE admin_triggers SET secret='', enabled=1")
+        await self.look()
+        self.assertIn("Enter it again", self.row()["problem"])
+        await self.call("PUT", URL + "/1", {"name": "Other"}, expect=400)
+        kept = json.dumps({"uid": 4})
+        self.ctx.db.x("UPDATE admin_triggers SET state=?", (kept,))
+        with mock.patch.object(self.triggers, "tick", mock.AsyncMock()):        # only what the change itself does
+            self.triggers._due[1] = float("inf")                # the pause after failures
+            await self.call("PUT", URL + "/1", {"secret": "right" * 3})
+            row = self.row()
+            self.assertEqual((row["problem"], row["failures"], row["state"], 1 in self.triggers._due), ("", 0, kept, False))
+            self.ctx.db.x("UPDATE admin_triggers SET secret='', problem='old'")
+            await self.call("PUT", URL + "/1", {"enabled": False})      # without a password it can be switched off and changed, and not switched on
+            await self.call("PUT", URL + "/1", {"name": "Other"})
+            self.assertEqual((self.row()["enabled"], self.row()["problem"], self.row()["name"]), (0, "", "Other"))
+            await self.call("PUT", URL + "/1", {"enabled": True}, expect=400)
+
+    async def test_it_looks_by_itself_once_the_key_is_back(self):
+        seen = []
+
+        async def look(config, secret, state, *more):
+            seen.append(secret)
+            return {"uid": 1}, []
+        with mock.patch.object(sources, "look_mail", look):
+            await self.add("email", {"host": "mail.example.com", "user": "me"}, on=False, secret="right" * 3)
+            with locked(self.ctx):
+                await self.call("PUT", URL + "/1", {"enabled": True})
+                await wait_until(lambda: "locked" in (self.row()["problem"] or ""), 10)
+                self.assertEqual(seen, [])
+            await wait_until(lambda: seen and not self.row()["problem"], 10)
 
     async def test_the_test_button_starts_nothing(self):
         self.put("old.txt")

@@ -97,6 +97,9 @@ CREATE TABLE IF NOT EXISTS admin_work(id INTEGER PRIMARY KEY AUTOINCREMENT, remo
     def secrets(self) -> list[str]:
         return self.worker.secrets()
 
+    def secrets_changed(self) -> None:
+        self.worker.secrets_changed()
+
     def _tap(self, event: str, data: dict) -> None:
         if event == "grid.updated" and data.get("kill") is True:
             for job in self.db.q("SELECT * FROM admin_jobs WHERE status IN ('queued','sent','running')"):

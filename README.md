@@ -486,15 +486,21 @@ reads and searches the code, changes files, runs builds and tests, and shows eac
 
 Commands that you were not asked about run without any network, not even to the program itself. So tests that open a port need your approval. They can
 write only in the project folder, a temporary folder and a cache of their own, and cannot read saved keys and logins. If the project folder is the whole home folder,
-every command asks. Tools that talk to a helper process of their own, such as Gradle, or that use shared memory, such as Python's `multiprocessing`, may need your approval too. Commands are not given the keys of the program's resources, and without network they cannot read them. An approved command runs once with network access, without the start files
+every command asks. Tools that talk to a helper process of their own, such as Gradle, or that use shared memory, such as Python's `multiprocessing`, may need your approval too. Commands are not given the keys of the program's resources and cannot read the file with them, with network or without. An approved command runs once with network access, without the start files
 of the shell, without `~/bin`, and without the hooks, aliases and helpers of a git repository. If files that run later have changed, the next card for the network lists them,
 and the addresses that changed git settings name. If more of them change before the command runs, you are asked again. Nothing that a command without network has started keeps running after it.
+
+**Sudo in these commands.** Sudo is blocked in commands with network, also for a program that may use it in the chat. To allow it, for example to install software, turn on **Sudo in Code tab commands
+with network** in the program's **SETTINGS** tab, under Code tab. It is off at first, and the i button next to it says what it means: these commands can then read the file with the stored secrets of this program.
+When a command fails because of this, the conversation tells you which switch it is.
 
 **What this does not catch**
 
 - An approved command with network access runs what is in the project: `npm install` or `make` can start a script that the agent wrote before. Look at the
-  changes before you approve. It could also read the keys of the program's resources from their file. For a key that only Cybertron should use,
+  changes before you approve. It cannot read the file with the keys of the program's resources, unless you turn on the switch above. One way is left on a Linux kernel
+  older than 6.7, which many WSL installations have: such a script could make the program's browser open that file. For a key that only Cybertron should use,
   keep it from the program: see [Secrets](#secrets).
+- Tools that talk to another program on the same machine through a socket file, such as ssh-agent, Docker or a local database, do not work in these commands.
 - A program can open files without naming them. A rule about a file does not stop `make test` from reading it.
 - Keys of resources are taken out of what the agent sees: it says "[secret NAME hidden]" there. Not when they are shorter than 8 characters (16 for a key that only Cybertron uses), or changed into a form that Cybertron does not recognise.
 - With an extremely large home folder (about two million files) no command gets network access, because not everything can be checked.
@@ -718,7 +724,8 @@ What it does **not** protect against - read this before giving a program real cr
 
 ### Secrets
 
-API keys of providers, secret variables of resources and headers of MCP servers are encrypted in the database. There is nothing to
+API keys of providers, secret variables of resources and headers of MCP servers are encrypted in the database. So are the password or key of a trigger, the private key for the log collector,
+and the connection of this computer to another Cybertron. There is nothing to
 set up: an existing installation is changed over at the first start after the upgrade. **Settings > Stored secrets** shows how they are kept.
 
 - **Where the key is.** In the keystore of your computer: the macOS Keychain, or a file that Windows protects for your user (DPAPI).
@@ -735,7 +742,7 @@ set up: an existing installation is changed over at the first start after the up
   characters and ones that look like a word, a path, a web address or a user name. Passwords and keys inside a web address are replaced too. Give a variable a name that says what it is: `NAS_PASSWORD=correcthorse` is
   replaced, `NAS=correcthorse` is not. A program that has a value can also disguise it. Treat this as a safety net.
 
-What can still read them: a program with *allow sudo* and anyone who is root in the VM, and every process of your own user on the Mac or PC.
+What can still read them: a program with *allow sudo*, commands of the Code tab when you let them use sudo, and anyone who is root in the VM, and every process of your own user on the Mac or PC.
 
 ### Program teams
 
