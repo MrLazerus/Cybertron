@@ -199,6 +199,15 @@ class ShellTests(Base):
         self.assertEqual(f.feed(b"abc\x1eNG") + f.flush(), b"abc\x1eNG")
         self.assertIsNone(f.cwd)
 
+    def test_marker_filter_keeps_output_after_an_early_marker(self):
+        mark, end = b"\x1eCYCWD-ab:", b"\x1e"
+        stream = b"OWN\n" + mark + b"/job" + end + b"EXT\nEND\n" + mark + b"/final" + end
+        for size in (1, 2, 3, 7, 100):
+            f = _MarkerFilter(mark, end)
+            out = b"".join(f.feed(stream[i:i + size]) for i in range(0, len(stream), size)) + f.flush()
+            self.assertEqual(out, b"OWN\nEXT\nEND\n")
+            self.assertEqual(f.cwd, "/final")
+
     def test_log_rotation(self):
         path = self.base / "t.log"
         tl = TerminalLog(path, max_bytes=1000)

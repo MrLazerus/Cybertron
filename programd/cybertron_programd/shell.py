@@ -120,32 +120,39 @@ class _MarkerFilter:
         self.cwd: str | None = None
 
     def feed(self, data: bytes) -> bytes:
-        """Return the bytes that are safe to show now."""
-        self.pending += data
-        if self.in_marker:
-            self._try_finish()
-            return b""
-        idx = self.pending.find(self.mark)
-        if idx >= 0:
-            visible = self.pending[:idx]
-            self.pending = self.pending[idx + len(self.mark):]
-            self.in_marker = True
-            self._try_finish()
-            return visible
-        # hold back a possible partial marker at the end
-        keep = 0
-        for n in range(min(len(self.mark) - 1, len(self.pending)), 0, -1):
-            if self.pending.endswith(self.mark[:n]):
-                keep = n
-                break
-        visible = self.pending[:len(self.pending) - keep]
-        self.pending = self.pending[len(self.pending) - keep:]
-        return visible
+        """Return the bytes that are safe to show now.
 
-    def _try_finish(self) -> None:
-        idx = self.pending.find(self.end)
-        if idx >= 0 and self.cwd is None:
-            self.cwd = self.pending[:idx].decode("utf-8", "replace")
+        A background job runs in a subshell. If that job is killed, the subshell can run the
+        EXIT trap and write the cwd marker before the command has finished. Later output is
+        still the command's output, so a finished marker is removed and reading goes on.
+        The last finished marker is the working directory.
+        """
+        self.pending += data
+        visible = bytearray()
+        while True:
+            if self.in_marker:
+                idx = self.pending.find(self.end)
+                if idx < 0:
+                    return bytes(visible)
+                self.cwd = self.pending[:idx].decode("utf-8", "replace")
+                self.pending = self.pending[idx + len(self.end):]
+                self.in_marker = False
+                continue
+            idx = self.pending.find(self.mark)
+            if idx >= 0:
+                visible += self.pending[:idx]
+                self.pending = self.pending[idx + len(self.mark):]
+                self.in_marker = True
+                continue
+            # hold back a possible partial marker at the end
+            keep = 0
+            for n in range(min(len(self.mark) - 1, len(self.pending)), 0, -1):
+                if self.pending.endswith(self.mark[:n]):
+                    keep = n
+                    break
+            visible += self.pending[:len(self.pending) - keep]
+            self.pending = self.pending[len(self.pending) - keep:]
+            return bytes(visible)
 
     def flush(self) -> bytes:
         """Stream ended: anything held back that was not a marker is ordinary output."""
