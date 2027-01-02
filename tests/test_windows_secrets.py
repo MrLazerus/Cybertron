@@ -44,8 +44,6 @@ class WindowsSecretsTests(unittest.TestCase):
         send = self.function(self.start, "Send-SecretsKey")
         host = send[send.index("if ($store -eq 'host')"):send.index("elseif")]
         self.assertNotIn("New-SecretsKey", host)
-        other = send[send.index("elseif"):]
-        self.assertLess(other.index("$files.Count -gt 0) { return"), other.index("New-SecretsKey"))     # nor when a file is there
 
     def test_a_problem_does_not_stop_the_start(self):
         self.assertRegex(self.start, r"try \{ \$keyAdvice = \[string\]\(Send-SecretsKey \$config\) \}\s+catch")

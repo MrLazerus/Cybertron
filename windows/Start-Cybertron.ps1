@@ -596,8 +596,8 @@ function Send-SecretsKey($Config) {
     elseif ($store -eq 'local' -or $store -eq 'none') {
         $files = @(Get-SecretsKeyFiles $Config.distro '')
         foreach ($file in $files) { if ($key -eq '') { $key = Read-SecretsKey $file } }
-        # A file that Windows does not decrypt now can be the key that is needed later: no other one is made.
-        if ($key -eq '' -and $files.Count -gt 0) { return "Windows did not decrypt the key for Cybertron's stored API keys and passwords, so their key stays in the grid for now. Nothing was changed. $settingsHint" }
+        # Also when there is a file that Windows does not decrypt any more: the grid still has its own key, which
+        # opens everything until it has taken over this one. The file is left alone.
         if ($key -eq '') {
             $key = New-SecretsKey $Config.distro
             $made = $true

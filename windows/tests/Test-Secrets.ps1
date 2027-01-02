@@ -51,7 +51,7 @@ try {
     $script:statusCode = 0
     $script:status = '{"ok": true, "store": "host", "key_id": "d1528c4eb75913e8", "host": true}'
     Check 'the grid has it already' (Send-SecretsKey $config) ''
-    Check 'nothing was made or sent until now' @($script:sent.Count, (Get-KeyFiles).Count) @(0, 0)
+    Check 'nothing was made or sent until now' @($script:sent.Count, @(Get-KeyFiles).Count) @(0, 0)
 
     # the first time
     $script:status = '{"ok": true, "store": "local", "key_id": "d1528c4eb75913e8", "host": false}'
@@ -88,7 +88,7 @@ try {
     $script:status = '{"ok": true, "store": "unknown", "key_id": "", "host": false}'
     Check 'a damaged record' ((Send-SecretsKey $config) -like '*damaged*') $true
     Check 'nothing was sent in these cases' $script:sent.Count 4
-    Check 'and no key was made' (Get-KeyFiles).Count 2
+    Check 'and no key was made' (@(Get-KeyFiles).Count) 2
     $script:status = '{"ok": true, "store": "host", "key_id": "' + $id + '", "host": false}'
     $script:sendCode = 1
     Check 'the grid refuses it' ((Send-SecretsKey $config) -like '*did not take the key*') $true
@@ -98,19 +98,21 @@ try {
     Copy-Item -LiteralPath $path -Destination (Join-Path $AppDir "secrets-Other-$id.key")
     $script:status = '{"ok": true, "store": "local", "key_id": null, "host": false, "host_id": "' + $id + '"}'
     Check 'the slower one says nothing' (Send-SecretsKey $config) ''
-    Check 'and removes the key it has made' @(Get-KeyFiles | Where-Object { $_ -like 'secrets-Twice-*' }).Count 0
+    Check 'and removes the key it has made' (@(Get-KeyFiles | Where-Object { $_ -like 'secrets-Twice-*' }).Count) 0
     Check 'but not the other one' (Test-Path -LiteralPath $path) $true
     Remove-Item -LiteralPath (Join-Path $AppDir "secrets-Other-$id.key")
     $script:sendCode = 0
 
-    # A file that Windows does not decrypt is no reason for another key.
+    # A file that Windows does not decrypt any more, while the grid still has its own key.
     $before = $script:sent.Count
     [IO.File]::WriteAllBytes((Join-Path $AppDir 'secrets-Broken-0123456789abcdef.key'), [byte[]](1..40))
     $config.distro = 'Broken'
-    Check 'a key that cannot be decrypted' ((Send-SecretsKey $config) -like '*did not decrypt*stays in the grid*') $true
-    Check 'no other one was made' @(Get-KeyFiles | Where-Object { $_ -like 'secrets-Broken-*' }).Count 1
-    Check 'and none was sent' $script:sent.Count $before
-    Remove-Item -LiteralPath (Join-Path $AppDir 'secrets-Broken-0123456789abcdef.key')
+    Check 'a key that cannot be decrypted: another one is made' (Send-SecretsKey $config) ''
+    Check 'and sent' $script:sent.Count ($before + 1)
+    Check 'the next start' (Send-SecretsKey $config) ''
+    Check 'uses the same one' ($script:sent[$before][1] -ceq $script:sent[$before + 1][1]) $true
+    Check 'the old file is still there' (@(Get-KeyFiles | Where-Object { $_ -like 'secrets-Broken-*' }).Count) 2
+    Get-KeyFiles | Where-Object { $_ -like 'secrets-Broken-*' } | ForEach-Object { Remove-Item -LiteralPath (Join-Path $AppDir $_) }
     $config.distro = 'Cybertron'
 
     # removing Cybertron
