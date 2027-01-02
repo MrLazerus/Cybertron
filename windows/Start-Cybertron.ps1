@@ -457,7 +457,7 @@ function Stop-GpuPart($Config) {
 }
 
 # ---------------------------------------------------------------------------
-# The key of the stored secrets (SPEC section 4.7)
+# The key of the stored secrets (SPEC section 13)
 #
 # It is kept here, encrypted by Windows (DPAPI) for this Windows account, as
 # secrets-<distribution>-<key id>.key. The distribution has it in memory only,
