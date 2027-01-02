@@ -561,6 +561,16 @@ function Send-ToWsl([string]$Arguments, [string]$Text) {
     finally { $process.Dispose() }
 }
 
+# The id of the key from a keystore that the grid has at the moment, or ''.
+function Get-SecretsHostId([string]$Distro) {
+    $answer = Invoke-Captured 'wsl.exe' @('-d', $Distro, '-u', 'root', '--exec', $SecretsGridctl, 'secrets-status')
+    $line = @($answer.Lines | Where-Object { $_ -like '{*' }) | Select-Object -Last 1
+    if ($answer.Code -ne 0 -or $null -eq $line) { return '' }
+    try { $id = [string](Get-Setting ($line | ConvertFrom-Json) 'host_id' '') } catch { return '' }
+    if ($id -cnotmatch '^[0-9a-f]{16}$') { return '' }
+    return $id
+}
+
 # Hands the key over when the grid needs it. Returns '' or what is wrong. The
 # grid runs without the key too: its secrets stay encrypted, and the UI says so.
 function Send-SecretsKey($Config) {
@@ -573,6 +583,7 @@ function Send-SecretsKey($Config) {
     $store = [string](Get-Setting $status 'store' '')
     if ($store -eq '' -or [bool](Get-Setting $status 'host' $false)) { return '' }
     $key = ''
+    $made = $false
     if ($store -eq 'host') {
         # Only the key that the secrets were encrypted with: another one opens nothing.
         $id = [string](Get-Setting $status 'key_id' '')
@@ -583,13 +594,26 @@ function Send-SecretsKey($Config) {
         if ($key -eq '') { return "Windows did not decrypt the key for Cybertron's stored API keys and passwords, so they stay locked. Nothing was changed. $settingsHint" }
     }
     elseif ($store -eq 'local' -or $store -eq 'none') {
-        foreach ($file in @(Get-SecretsKeyFiles $Config.distro '')) { if ($key -eq '') { $key = Read-SecretsKey $file } }
-        if ($key -eq '') { $key = New-SecretsKey $Config.distro }
+        $files = @(Get-SecretsKeyFiles $Config.distro '')
+        foreach ($file in $files) { if ($key -eq '') { $key = Read-SecretsKey $file } }
+        # A file that Windows does not decrypt now can be the key that is needed later: no other one is made.
+        if ($key -eq '' -and $files.Count -gt 0) { return "Windows did not decrypt the key for Cybertron's stored API keys and passwords, so their key stays in the grid for now. Nothing was changed. $settingsHint" }
+        if ($key -eq '') {
+            $key = New-SecretsKey $Config.distro
+            $made = $true
+        }
     }
     else { return "The grid's record of the key for its stored secrets is damaged. $settingsHint" }
     $code = Send-ToWsl ('-d ' + $Config.distro + ' -u root --exec ' + $SecretsGridctl + ' secrets-key') $key
-    if ($code -ne 0) { return "The grid did not take the key for its stored secrets. They may stay locked. $settingsHint" }
-    return ''
+    if ($code -eq 0) { return '' }
+    # Started twice at the same moment, and the other one was faster: its key is the one that counts.
+    $id = Get-SecretsHostId $Config.distro
+    $own = Get-SecretsKeyId $key
+    if ($id -ne '' -and $id -ne $own -and @(Get-SecretsKeyFiles $Config.distro $id).Count -gt 0) {
+        if ($made) { Remove-Item -LiteralPath (Join-Path $AppDir ('secrets-' + $Config.distro + '-' + $own + '.key')) -Force -ErrorAction SilentlyContinue }
+        return ''
+    }
+    return "The grid did not take the key for its stored secrets. They may stay locked. $settingsHint"
 }
 
 # Dot-sourcing (". .\Start-Cybertron.ps1") only loads the functions (tests).

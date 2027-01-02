@@ -93,6 +93,26 @@ try {
     $script:sendCode = 1
     Check 'the grid refuses it' ((Send-SecretsKey $config) -like '*did not take the key*') $true
 
+    # Two starts at the same moment: the other one was faster, and its key is kept.
+    $config.distro = 'Twice'
+    Copy-Item -LiteralPath $path -Destination (Join-Path $AppDir "secrets-Other-$id.key")
+    $script:status = '{"ok": true, "store": "local", "key_id": null, "host": false, "host_id": "' + $id + '"}'
+    Check 'the slower one says nothing' (Send-SecretsKey $config) ''
+    Check 'and removes the key it has made' @(Get-KeyFiles | Where-Object { $_ -like 'secrets-Twice-*' }).Count 0
+    Check 'but not the other one' (Test-Path -LiteralPath $path) $true
+    Remove-Item -LiteralPath (Join-Path $AppDir "secrets-Other-$id.key")
+    $script:sendCode = 0
+
+    # A file that Windows does not decrypt is no reason for another key.
+    $before = $script:sent.Count
+    [IO.File]::WriteAllBytes((Join-Path $AppDir 'secrets-Broken-0123456789abcdef.key'), [byte[]](1..40))
+    $config.distro = 'Broken'
+    Check 'a key that cannot be decrypted' ((Send-SecretsKey $config) -like '*did not decrypt*stays in the grid*') $true
+    Check 'no other one was made' @(Get-KeyFiles | Where-Object { $_ -like 'secrets-Broken-*' }).Count 1
+    Check 'and none was sent' $script:sent.Count $before
+    Remove-Item -LiteralPath (Join-Path $AppDir 'secrets-Broken-0123456789abcdef.key')
+    $config.distro = 'Cybertron'
+
     # removing Cybertron
     . (Join-Path $windowsDir 'Install-Cybertron.ps1')
     $AppDir = Split-Path -Parent $path
