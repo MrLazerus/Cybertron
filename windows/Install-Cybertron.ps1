@@ -1229,9 +1229,20 @@ function Remove-WindowsSide {
     }
 }
 
+# The key of the stored secrets that Start-Cybertron.ps1 keeps for a distribution.
+# Only once the grid it belongs to is gone: without it nobody can read them.
+function Remove-SecretsKeys([string]$Distro) {
+    if (-not (Test-Path -LiteralPath $AppDir)) { return }
+    $pattern = '^secrets-' + [regex]::Escape($Distro) + '-[0-9a-f]{16}\.key(\.new)?$'
+    foreach ($file in @(Get-ChildItem -LiteralPath $AppDir -Force | Where-Object { -not $_.PSIsContainer -and $_.Name -match $pattern })) {
+        Remove-Item -LiteralPath $file.FullName -Force -ErrorAction SilentlyContinue
+    }
+}
+
 function Uninstall-FromWsl($Settings) {
     $distro = $Settings.distro
     if (-not (Get-Command 'wsl.exe' -ErrorAction SilentlyContinue) -or -not (Test-DistroInstalled $distro)) {
+        # (the key of its secrets is kept: WSL may only be unable to list it right now)
         Write-Note "The WSL distribution '$distro' does not exist (anymore): nothing to remove inside WSL"
         return
     }
@@ -1247,6 +1258,7 @@ function Uninstall-FromWsl($Settings) {
         [void](Invoke-Captured 'wsl.exe' @('--terminate', $distro))
         $code = Invoke-Streamed 'wsl.exe' @('--unregister', $distro)
         if ($code -ne 0) { Stop-Install "wsl --unregister $distro failed (exit code $code)." }
+        Remove-SecretsKeys $distro
         return
     }
 
@@ -1261,6 +1273,7 @@ function Uninstall-FromWsl($Settings) {
     else {
         $code = Invoke-Streamed 'wsl.exe' @('-d', $distro, '-u', 'root', '--exec', 'bash', $script, '--uninstall')
         if ($code -ne 0) { $problem = "The Linux-side uninstaller failed (exit code $code); see the output above." }
+        else { Remove-SecretsKeys $distro }
     }
     if ($problem -ne '') {
         $hint = ''

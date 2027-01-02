@@ -8,6 +8,8 @@
     "wsl --exec sleep infinity" process (WSL stops idle distributions otherwise),
     waits for the control server and opens the UI in an Edge/Chrome app window.
     SSH/VM mode: waits for the VM's control server and opens the UI.
+    WSL mode also hands the distribution the key of its stored secrets (API keys,
+    passwords), which Windows keeps encrypted for this Windows account.
     Cybertron has no login by default: the window opens straight into the grid
     and nothing has to be typed, on the first run or later. (Only a server
     switched to CYBERTRON_AUTH=password asks for a password; for that case the
@@ -454,6 +456,142 @@ function Stop-GpuPart($Config) {
     Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $arguments -WindowStyle Hidden -Wait
 }
 
+# ---------------------------------------------------------------------------
+# The key of the stored secrets (SPEC section 4.7)
+#
+# It is kept here, encrypted by Windows (DPAPI) for this Windows account, as
+# secrets-<distribution>-<key id>.key. The distribution has it in memory only,
+# so it is handed over after every start, through a pipe: never as an argument,
+# in the distribution's files, in a log or on the screen. In VM mode the VM
+# has a key of its own.
+# ---------------------------------------------------------------------------
+
+$SecretsGridctl = '/opt/cybertron/vm/gridctl'
+
+function ConvertFrom-HexText([string]$Text) {
+    $bytes = New-Object byte[] ($Text.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($Text.Substring(2 * $i, 2), 16) }
+    return , $bytes
+}
+
+function ConvertTo-HexText([byte[]]$Bytes) {
+    return ([BitConverter]::ToString($Bytes)).Replace('-', '').ToLowerInvariant()
+}
+
+# The same as in vm/gridctl and server/cybertron/secretbox.py.
+function Get-SecretsKeyId([string]$Key) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = $sha.ComputeHash([byte[]]([Text.Encoding]::ASCII.GetBytes('cybertron-key-id:') + (ConvertFrom-HexText $Key)))
+    }
+    finally { $sha.Dispose() }
+    return (ConvertTo-HexText $digest).Substring(0, 16)
+}
+
+function Protect-SecretsKey([string]$Key) {
+    Add-Type -AssemblyName System.Security
+    $data = [Security.Cryptography.ProtectedData]::Protect((ConvertFrom-HexText $Key), [Text.Encoding]::ASCII.GetBytes('cybertron-secrets'), [Security.Cryptography.DataProtectionScope]::CurrentUser)
+    return , $data
+}
+
+function Unprotect-SecretsKey([byte[]]$Data) {
+    Add-Type -AssemblyName System.Security
+    return (ConvertTo-HexText ([Security.Cryptography.ProtectedData]::Unprotect($Data, [Text.Encoding]::ASCII.GetBytes('cybertron-secrets'), [Security.Cryptography.DataProtectionScope]::CurrentUser)))
+}
+
+# The key files: of one distribution, or with one key id (the distribution may
+# have been renamed since).
+function Get-SecretsKeyFiles([string]$Distro, [string]$Id) {
+    if (-not (Test-Path -LiteralPath $AppDir)) { return }
+    $pattern = '^secrets-' + [regex]::Escape($Distro) + '-[0-9a-f]{16}\.key$'
+    if ($Id -ne '') { $pattern = '^secrets-.+-' + $Id + '\.key$' }
+    Get-ChildItem -LiteralPath $AppDir -Force | Where-Object { -not $_.PSIsContainer -and $_.Name -match $pattern } |
+        Sort-Object -Property LastWriteTime -Descending | ForEach-Object { $_.FullName }
+}
+
+# The key in a file, or '' when Windows does not decrypt it (another account,
+# a password that an administrator reset) or it is not the key it says it is.
+function Read-SecretsKey([string]$Path) {
+    try {
+        $key = Unprotect-SecretsKey ([IO.File]::ReadAllBytes($Path))
+        if ($key -cmatch '^[0-9a-f]{64}$' -and $Path.EndsWith('-' + (Get-SecretsKeyId $key) + '.key')) { return $key }
+    }
+    catch { }
+    return ''
+}
+
+# Makes a key, stores it, and returns it only when it can be read back.
+function New-SecretsKey([string]$Distro) {
+    $bytes = New-Object byte[] 32
+    $random = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $random.GetBytes($bytes) } finally { $random.Dispose() }
+    $key = ConvertTo-HexText $bytes
+    if (-not (Test-Path -LiteralPath $AppDir)) { [void](New-Item -ItemType Directory -Path $AppDir -Force) }
+    $path = Join-Path $AppDir ('secrets-' + $Distro + '-' + (Get-SecretsKeyId $key) + '.key')
+    [IO.File]::WriteAllBytes($path + '.new', (Protect-SecretsKey $key))
+    Move-Item -LiteralPath ($path + '.new') -Destination $path
+    if ((Read-SecretsKey $path) -cne $key) { throw 'the key could not be read back' }
+    return $key
+}
+
+# Runs wsl.exe with $Text on its stdin and returns the exit code.
+function Send-ToWsl([string]$Arguments, [string]$Text) {
+    $info = New-Object System.Diagnostics.ProcessStartInfo
+    $info.FileName = 'wsl.exe'
+    $info.Arguments = $Arguments
+    $info.UseShellExecute = $false
+    $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true
+    $info.RedirectStandardOutput = $true
+    $info.RedirectStandardError = $true
+    $process = [System.Diagnostics.Process]::Start($info)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        $process.StandardInput.Write($Text + "`n")
+        $process.StandardInput.Close()
+        if (-not $process.WaitForExit(60000)) {
+            $process.Kill()
+            return -1
+        }
+        [void]$output.Result
+        [void]$errors.Result
+        return $process.ExitCode
+    }
+    finally { $process.Dispose() }
+}
+
+# Hands the key over when the grid needs it. Returns '' or what is wrong. The
+# grid runs without the key too: its secrets stay encrypted, and the UI says so.
+function Send-SecretsKey($Config) {
+    if ($Config.mode -ne 'wsl') { return '' }
+    $settingsHint = 'Settings > Stored secrets in Cybertron says what to do.'
+    $answer = Invoke-Captured 'wsl.exe' @('-d', $Config.distro, '-u', 'root', '--exec', $SecretsGridctl, 'secrets-status')
+    $line = @($answer.Lines | Where-Object { $_ -like '{*' }) | Select-Object -Last 1
+    if ($answer.Code -ne 0 -or $null -eq $line) { return '' }      # an older grid
+    try { $status = $line | ConvertFrom-Json } catch { return '' }
+    $store = [string](Get-Setting $status 'store' '')
+    if ($store -eq '' -or [bool](Get-Setting $status 'host' $false)) { return '' }
+    $key = ''
+    if ($store -eq 'host') {
+        # Only the key that the secrets were encrypted with: another one opens nothing.
+        $id = [string](Get-Setting $status 'key_id' '')
+        if ($id -cnotmatch '^[0-9a-f]{16}$') { return '' }
+        $files = @(Get-SecretsKeyFiles $Config.distro $id)
+        if ($files.Count -eq 0) { return "The key for Cybertron's stored API keys and passwords is not on this PC (for this Windows account), so they stay locked. Nothing was changed. $settingsHint" }
+        foreach ($file in $files) { if ($key -eq '') { $key = Read-SecretsKey $file } }
+        if ($key -eq '') { return "Windows did not decrypt the key for Cybertron's stored API keys and passwords, so they stay locked. Nothing was changed. $settingsHint" }
+    }
+    elseif ($store -eq 'local' -or $store -eq 'none') {
+        foreach ($file in @(Get-SecretsKeyFiles $Config.distro '')) { if ($key -eq '') { $key = Read-SecretsKey $file } }
+        if ($key -eq '') { $key = New-SecretsKey $Config.distro }
+    }
+    else { return "The grid's record of the key for its stored secrets is damaged. $settingsHint" }
+    $code = Send-ToWsl ('-d ' + $Config.distro + ' -u root --exec ' + $SecretsGridctl + ' secrets-key') $key
+    if ($code -ne 0) { return "The grid did not take the key for its stored secrets. They may stay locked. $settingsHint" }
+    return ''
+}
+
 # Dot-sourcing (". .\Start-Cybertron.ps1") only loads the functions (tests).
 if ($MyInvocation.InvocationName -eq '.') { return }
 
@@ -494,6 +632,10 @@ try {
     try { Start-GpuHelper $config } catch { Write-Host ('The helper of Use GPU did not start: ' + $_.Exception.Message) }
     $authMode = Get-AuthMode $ready.auth
     $setupRequired = [bool](Get-Setting $ready.auth 'setup_required' $false)
+    # Never a reason not to start. The window shows the same while secrets are locked.
+    try { $keyAdvice = [string](Send-SecretsKey $config) }
+    catch { $keyAdvice = 'The key for the stored secrets was not handed to the grid: Windows did not store or return it.' }
+    if ($keyAdvice -ne '') { Write-Host $keyAdvice }
     # Never a reason not to start: a problem here only affects the local model.
     $llmAdvice = ''
     try { $llmAdvice = [string](Update-LocalLlmHost $config) } catch { $llmAdvice = '' }

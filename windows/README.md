@@ -465,6 +465,16 @@ folder `converter`, or the official source archive of llama.cpp at one commit, w
   provided that git is installed on this PC. Any other folder is copied whole; see
   [Updating](../README.md#updating).
 
+### The key of the stored secrets
+
+API keys and passwords in the grid are encrypted ([Secrets](../README.md#secrets)). In WSL mode their key is in
+`%LOCALAPPDATA%\Cybertron\secrets-<name>-<key id>.key`, encrypted by Windows for your user (DPAPI): the file is of no use to another user
+or on another PC. `Start-Cybertron.ps1` hands the key over each time it starts Cybertron; in the distribution it is in memory only. It is never an
+argument of a command, and never in a log. Software that runs as you can read it, as the launcher does. A VM in ssh mode keeps a key of its own.
+
+If the distribution was started in another way, the secrets stay locked until you start Cybertron with its shortcut. Nothing is lost. When Windows
+was installed anew, or the file is gone, **Settings > Stored secrets** lets you enter the secrets again.
+
 ## Removing Cybertron
 
 ```powershell
@@ -476,7 +486,7 @@ powershell -ExecutionPolicy Bypass -File .\windows\Install-Cybertron.ps1 -Uninst
 
 `-Uninstall` stops the keep-alive, runs the Linux-side uninstaller
 (`vm/provision.sh --uninstall`: services, program accounts, firewall table, sudoers rule; apt
-packages stay) and removes the launcher, `config.json` and the shortcuts. `-RemoveDistro` only
+packages stay) and removes the launcher, `config.json`, the key of the stored secrets and the shortcuts. `-RemoveDistro` only
 ever deletes a distribution that this installer created - never one you passed with `-Force`.
 If the Linux side cannot be removed (VM switched off, no uninstaller found) nothing is removed on Windows either, unless you add `-Force`.
 The installer itself never deletes or moves a `distro\ext4.vhdx` below `%LOCALAPPDATA%`: it
@@ -507,18 +517,20 @@ current `vm/provision.sh --uninstall` in the distribution or VM: it keeps the ac
 | "...a Cybertron installation this build does not recognise" | Nothing was changed. Copy the files of its programs that you want to keep: removing it deletes them. Then remove it (`-Uninstall`, or `-Uninstall -RemoveDistro` for Cybertron's own distribution) and run the installer again. |
 | "...but the newer version ... is installed" | The folder is older than the installed grid, which was not changed. Get the current version, or see "An older version" under [Daily use](#daily-use). |
 | Launcher: "did not answer ... within 150 seconds" | The message shows the service state. Look at the log: `wsl -d Cybertron -u root journalctl -u cybertron -n 50`. Running the installer again repairs most things. |
+| The UI says "Secrets locked" | Start Cybertron with its shortcut: that hands over the key. If the key is gone, **Settings > Stored secrets** lets you enter the secrets again. |
 | VM mode: launcher cannot connect | Is the VM running? Did its address change (`hostname -I` in the VM)? Re-run the installer with the new `-SshHost`. Is port 7717 allowed if you enabled a firewall in the VM (`sudo ufw allow 7717/tcp`)? |
 | Provisioning fails while downloading packages | Network or proxy problem inside the VM. Fix it (`curl -I https://archive.ubuntu.com` must work there) and re-run; the script continues where it makes sense. |
 | The shortcut has a generic icon | `cybertron.ico` was missing next to the scripts at install time; regenerate with `python windows\make-icon.py` and re-run the installer. |
 
 ## Testing the scripts
 
-All three run on any Windows with PowerShell 5.1, need no WSL and only write below `%TEMP%`:
+All four run on any Windows with PowerShell 5.1, need no WSL and only write below `%TEMP%`:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\tests\Test-CybertronScripts.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\tests\Test-InstallFlow.ps1
 powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\tests\Test-CybertronGpu.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File .\windows\tests\Test-Secrets.ps1
 ```
 
 `Test-CybertronScripts.ps1` checks the settings logic, the binary-safe file transfer, what is packed
@@ -530,6 +542,7 @@ re-run) against a simulated `wsl.exe`;
 `Test-CybertronGpu.ps1` checks the helper of Use GPU (what the PC is, the forms of requests, lock and
 stop, whose distribution is removed) with stand-ins for WSL. It needs no graphics card, and proves
 nothing about training on one.
+`Test-Secrets.ps1` checks the key of the stored secrets, with keys made for the test.
 
 More (LLM providers, programs, security model, Linux-side troubleshooting): the main
 [`README.md`](../README.md).
