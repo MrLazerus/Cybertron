@@ -341,6 +341,9 @@ class FilterTests(unittest.TestCase):
 def no_kernel(**functions):
     """Everything around the system calls, on any system. ``functions``: of offline.py, what they do instead."""
     with contextlib.ExitStack() as stack:
+        # offline.py gives the command the usual SIGPIPE. Here no command replaces the process, and the next test that writes to
+        # a closed connection would end all of them.
+        stack.callback(signal.signal, signal.SIGPIPE, signal.getsignal(signal.SIGPIPE))
         for name, effect in {"_prctl": lambda *a: 0, "_enter": lambda *a: None, "_landlock_version": lambda: 4, "verify_network": lambda *a: None,
                              "_sees_parent": lambda: True, "_tasks": lambda pid: [pid], "_reached": lambda pid: False, **functions}.items():
             stack.enter_context(mock.patch.object(offline, name, side_effect=effect))
@@ -459,14 +462,16 @@ class NetworkGuardTests(unittest.TestCase):
         report = folder / "report"
         mark = offline.NETWORK + str(report)
         argv = [mark, json.dumps(self.POLICY), "--", "/bin/bash", "-c", "x"]
-        order = []
+        order, before = [], signal.getsignal(signal.SIGPIPE)
         with no_kernel(_enter=lambda *a: order.append("landlock"), _set_no_new_privs=lambda: order.append("no_new_privs"),
                        _set_filter=lambda *a: order.append("filter"), verify_network=lambda *a: order.append("checked")) as execv:
             execv.side_effect = lambda *a: order.append("command")
             offline.main(argv)
+            self.assertEqual(signal.getsignal(signal.SIGPIPE), signal.SIG_DFL)
             execv.assert_called_once_with("/bin/bash", ["/bin/bash", "-c", "x"])
         self.assertEqual(order, ["no_new_privs", "landlock", "filter", "checked", "command"])
         self.assertFalse(report.exists())
+        self.assertEqual(signal.getsignal(signal.SIGPIPE), before)
         with no_kernel(_landlock_version=lambda: 6, _reached=lambda pid: True, _set_filter=lambda *a: None) as execv:      # signals that still get out
             self.assertEqual(offline.main(argv), offline.FAILED)
             execv.assert_not_called()
