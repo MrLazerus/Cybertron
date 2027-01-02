@@ -21,13 +21,13 @@ MOCK_PORT ?= 8099
 AUTH ?= none
 FAKE_PASSWORD ?= cybertron-dev
 
-PY_DIRS := common server programd scripts tests
+PY_DIRS := common server programd hostgpu scripts tests
 SH_DIRS := vm scripts windows
 
 .PHONY: test lint run-fake smoke-fake clean
 
 test:
-	PYTHONPATH="$$PWD/common:$$PWD/server:$$PWD/programd:$$PWD/scripts" $(PY) -m pytest
+	PYTHONPATH="$$PWD/common:$$PWD/server:$$PWD/programd:$$PWD/hostgpu:$$PWD/scripts" $(PY) -m pytest
 
 lint:
 	@dirs=""; for d in $(PY_DIRS); do if [ -d "$$d" ]; then dirs="$$dirs $$d"; fi; done; \
