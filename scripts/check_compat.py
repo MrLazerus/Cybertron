@@ -358,8 +358,8 @@ def change_admin(port: int, program: int, provider: int) -> None:
     call(port, "POST", at + "triggers", {"kind": "schedule", "name": "Morning", "task": "Look around.", "program_id": program,
                                          "config": {"schedule": "0 5 * * *"}})
     call(port, "PUT", at + "triggers/1", {"enabled": True})
-    call(port, "POST", at + "triggers", {"kind": "push", "name": "Code", "task": "Look at it.", "program_id": program, "secret": MODEL_KEY,
-                                         "config": {"url": "https://git.example.test/a.git"}})
+    call(port, "POST", at + "triggers", {"kind": "email", "name": "Mail", "task": "Look at it.", "program_id": program, "secret": MODEL_KEY,
+                                         "config": {"host": "127.0.0.1", "user": "nobody"}})
     call(port, "POST", at + "scorecards/tasks", {"name": "Own", "kind": "writing", "task": "Say hello", "answer": "hello"})
     call(port, "POST", at + "scorecards/run", {"provider_id": provider, "model": "mock-1", "rounds": 1})
     call(port, "POST", at + "scorecards/stop", {})
