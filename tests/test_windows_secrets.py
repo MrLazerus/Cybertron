@@ -45,6 +45,12 @@ class WindowsSecretsTests(unittest.TestCase):
         host = send[send.index("if ($store -eq 'host')"):send.index("elseif")]
         self.assertNotIn("New-SecretsKey", host)
 
+    def test_no_new_key_while_the_secrets_may_depend_on_one(self):
+        send = self.function(self.start, "Send-SecretsKey")
+        own = send[send.index("elseif"):]
+        self.assertLess(own.index("'pending_id'"), own.index("New-SecretsKey"))
+        self.assertLess(own.index("No other key was made"), own.index("New-SecretsKey"))
+
     def test_a_problem_does_not_stop_the_start(self):
         self.assertRegex(self.start, r"try \{ \$keyAdvice = \[string\]\(Send-SecretsKey \$config\) \}\s+catch")
 

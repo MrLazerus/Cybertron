@@ -115,6 +115,19 @@ try {
     Get-KeyFiles | Where-Object { $_ -like 'secrets-Broken-*' } | ForEach-Object { Remove-Item -LiteralPath (Join-Path $AppDir $_) }
     $config.distro = 'Cybertron'
 
+    # A key that was handed over and is not recorded yet.
+    $before = $script:sent.Count
+    $files = @(Get-KeyFiles).Count
+    $script:status = '{"ok": true, "store": "none", "key_id": null, "pending_id": "' + $id + '", "host": false, "replaceable": false}'
+    Check 'a key that is not recorded yet' (Send-SecretsKey $config) ''
+    Check 'is handed over again' ($script:sent[$before][1] -ceq $key) $true
+    $script:status = '{"ok": true, "store": "none", "key_id": null, "pending_id": "fedcba9876543210", "host": false, "local": true, "replaceable": false}'
+    Check 'one that is not here' ((Send-SecretsKey $config) -like '*not on this PC*No other key was made*') $true
+    Check 'nothing was sent and no key was made' @($script:sent.Count, @(Get-KeyFiles).Count) @(($before + 1), $files)
+    $script:status = '{"ok": true, "store": "local", "key_id": null, "pending_id": "fedcba9876543210", "host": false, "local": true, "replaceable": true}'
+    Check 'while another one can take its place' (Send-SecretsKey $config) ''
+    Check 'another one is sent' $script:sent.Count ($before + 2)
+
     # removing Cybertron
     . (Join-Path $windowsDir 'Install-Cybertron.ps1')
     $AppDir = Split-Path -Parent $path

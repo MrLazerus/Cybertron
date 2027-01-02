@@ -594,6 +594,16 @@ function Send-SecretsKey($Config) {
         if ($key -eq '') { return "Windows did not decrypt the key for Cybertron's stored API keys and passwords, so they stay locked. Nothing was changed. $settingsHint" }
     }
     elseif ($store -eq 'local' -or $store -eq 'none') {
+        # A key that was handed over and is not recorded yet: the secrets may depend on it already. Another one is only
+        # used when the grid says that it can take the place of that one.
+        $pending = [string](Get-Setting $status 'pending_id' '')
+        if ($pending -cmatch '^[0-9a-f]{16}$') {
+            $files = @(Get-SecretsKeyFiles $Config.distro $pending)
+            foreach ($file in $files) { if ($key -eq '') { $key = Read-SecretsKey $file } }
+            if ($key -eq '' -and -not [bool](Get-Setting $status 'replaceable' $false)) {
+                return "The key for Cybertron's stored API keys and passwords is not on this PC (for this Windows account), or Windows did not decrypt it, so they stay locked. No other key was made. $settingsHint"
+            }
+        }
         $files = @(Get-SecretsKeyFiles $Config.distro '')
         foreach ($file in $files) { if ($key -eq '') { $key = Read-SecretsKey $file } }
         # Also when there is a file that Windows does not decrypt any more: the grid still has its own key, which
