@@ -712,6 +712,8 @@ programs may ask. What to know:
   other device, so tools that need one (FUSE mounts, VPN tunnels, KVM) do not work in a program. The installer's last lines say
   under "GPU and devices" whether this could be confirmed on your computer. Desktops that were running during the upgrade that
   brought this keep their old `/dev` until you restart them. A program with `allow sudo` can undo it.
+- **After an upgrade it comes back on by itself,** if it was on before and the test of your computer passes. Jobs you had approved
+  go on. If the upgrade would install something new for it, it stays off, and Settings asks you first.
 - **What is in a dataset can end up in the model.** Cybertron refuses a dataset that contains a secret of the program word for
   word. It does not recognize other private things. A model that you add to Ollama can be used by everybody who uses that Ollama.
 
