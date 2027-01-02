@@ -1191,6 +1191,12 @@ class Runtime:
         if state is not None:
             self._dequeue(state, [item for item in state.queue if item.team_run == team_run])
 
+    def drop_task(self, program_id: int, task: dict) -> None:
+        """Work of an admin feature that waits for its turn is not wanted any more."""
+        state = self._states.get(program_id)
+        if state is not None:
+            self._dequeue(state, [item for item in state.queue if item.task == task])
+
     def team_run_of(self, program_id: int) -> int | None:
         """The row in ``team_runs`` of the run that is going on, or of the notice that waits."""
         state = self._states.get(program_id)
@@ -1762,8 +1768,9 @@ class Runtime:
                 if state.stop_requested or self.kill:
                     raise _Stop()
                 await self._gate(state)
+                stuck = ""
                 if self._admin is not None:     # its files are being put back to a snapshot
-                    await self._interruptible(state, self._admin.snapshots.wait(program_id))
+                    stuck = await self._interruptible(state, self._admin.snapshots.wait(program_id))
                 for item in self._take_for_run(state, run_id, first):
                     if item.routine_id is not None:
                         routine_ids.append(item.routine_id)
@@ -1771,6 +1778,8 @@ class Runtime:
                     if item.message_id is not None:
                         db.x("UPDATE messages SET run_id=? WHERE id=? AND run_id IS NULL", (run_id, item.message_id))
                 first = False
+                if stuck:                       # after the messages were taken, or they would start the next run at once
+                    raise _RunError(stuck)
                 program = self._program(program_id)
                 if program is None:
                     raise _Stop()

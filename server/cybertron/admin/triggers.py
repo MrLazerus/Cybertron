@@ -178,7 +178,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
                 raise SourceError(self._target(trigger)[1])
             return await sources.look_folder(self.ctx, slug, config, state)
         if trigger["kind"] == "email":
-            return await sources.look_mail(config, secret, state, self.mail_context)
+            return await sources.look_mail(config, secret, state, self.mail_context, MAX_WAITING - self._count(trigger["id"], "waiting"))
         return await sources.look_push(self.ctx.runtime._http(), config, secret, state)
 
     # -- from an event to a run ---------------------------------------------------------------------
@@ -305,7 +305,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
         self.ctx.events.publish("admin.triggers", {})
 
     # -- what such a run may do ------------------------------------------------------------------------
-    def before_tool(self, program: dict, run: dict, name: str, args: dict, mcp: Any = None) -> Verdict:
+    async def before_tool(self, program: dict, run: dict, name: str, args: dict, mcp: Any = None) -> Verdict:
         if (run.get("task") or {}).get("feature") != self.name:
             return GO
         why = ""
@@ -322,6 +322,9 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
                 why = "it changes a hidden file, which can act later"
         elif name in ("file_write", "file_edit") and _hidden(str(args.get("path") or "")):
             why = "it changes a hidden file, which can act later"
+        if not why:                 # the same for where links, and the folder that the shell is in, really lead
+            found = await self.admin.rules.touches_hidden(program, name, args)
+            why = found.rstrip(".") if found else ""
         return Verdict(ASK, "This work was started by a trigger, not by you. You are asked because %s." % why, {"id": "triggers"}) if why else GO
 
     # -- a web form ------------------------------------------------------------------------------------
@@ -347,13 +350,13 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
 
     # -- the page --------------------------------------------------------------------------------------
     def routes(self, router: Any) -> None:
-        router.add_get("/api/admin/triggers", self._get)
+        router.add_get("/api/admin/triggers", self.get_triggers)
         router.add_post("/api/admin/triggers", self._create)
         router.add_put(r"/api/admin/triggers/{id:\d+}", self._update)
         router.add_delete(r"/api/admin/triggers/{id:\d+}", self._delete)
         router.add_post(r"/api/admin/triggers/{id:\d+}/test", self._test)
         router.add_post(r"/api/admin/triggers/{id:\d+}/address", self._address)
-        router.add_get(r"/api/admin/triggers/{id:\d+}/runs", self._runs)
+        router.add_get(r"/api/admin/triggers/{id:\d+}/runs", self.get_runs)
 
     def public(self, trigger: dict) -> dict:
         program_id, problem = self._target(trigger)
@@ -368,7 +371,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
             raise ApiError(404, "This trigger no longer exists.")
         return row
 
-    async def _get(self, request: web.Request) -> web.Response:
+    async def get_triggers(self, request: web.Request) -> web.Response:
         units = self.db.q("SELECT id, name, manager_id FROM team_units ORDER BY name, id")
         return json_response({"triggers": [self.public(t) for t in self.db.q("SELECT * FROM admin_triggers ORDER BY id")], "units": units,
                               "link": self.admin.devices.status(), "limits": {"per_hour": MAX_PER_HOUR, "per_day": MAX_PER_DAY}})
@@ -476,7 +479,7 @@ CREATE INDEX IF NOT EXISTS idx_admin_trigger_runs ON admin_trigger_runs(trigger_
         self.admin.log("user", "triggers.new_address", {"trigger": row["id"], "name": row["name"]})
         return json_response({"address": self._url(token), "path": "/hook/" + token})
 
-    async def _runs(self, request: web.Request) -> web.Response:
+    async def get_runs(self, request: web.Request) -> web.Response:
         rows = self.db.q("SELECT id, at, what, status, started_at, ended_at, run_id, program_id, error FROM admin_trigger_runs WHERE trigger_id=? ORDER BY id DESC LIMIT 50",
                          (self._row(request)["id"],))
         return json_response({"runs": rows})
